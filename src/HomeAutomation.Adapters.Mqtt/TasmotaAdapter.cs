@@ -1,0 +1,341 @@
+using System.Collections.Concurrent;
+using System.Globalization;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using HomeAutomation.Core.Adapters;
+using HomeAutomation.Core.Model;
+using Microsoft.Extensions.Logging;
+
+namespace HomeAutomation.Adapters.Mqtt;
+
+/// <summary>Parsed Tasmota native discovery config (tasmota/discovery/&lt;MAC&gt;/config).</summary>
+public sealed record TasmotaDevice
+{
+    public required string Mac { get; init; }
+    public required string Topic { get; init; }
+    public required string FullTopic { get; init; }
+    public required string[] Prefixes { get; init; } // cmnd, stat, tele
+    public required string Name { get; init; }
+    public string? Hostname { get; init; }
+    public string? Model { get; init; }
+    public string? Firmware { get; init; }
+    public string? Ip { get; init; }
+    public string Online { get; init; } = "Online";
+    public string Offline { get; init; } = "Offline";
+    /// <summary>Relay types per slot: 0 none, 1 relay, 2 light, 3 shutter.</summary>
+    public required int[] Relays { get; init; }
+    /// <summary>Light subtype: 0 none, 1 dimmer, 2 CT, 3 RGB, 4 RGBW, 5 RGBCW.</summary>
+    public int LightSubtype { get; init; }
+    public string[] FriendlyNames { get; init; } = [];
+
+    public string CommandTopic(string command) => Build(0) + command;
+    public string StatTopic(string suffix) => Build(1) + suffix;
+    public string TeleTopic(string suffix) => Build(2) + suffix;
+
+    private string Build(int prefix)
+    {
+        var t = FullTopic.Replace("%prefix%", Prefixes[prefix]).Replace("%topic%", Topic)
+            .Replace("%hostname%", Hostname ?? Topic).Replace("%id%", Mac.Length >= 6 ? Mac[^6..] : Mac);
+        return t.EndsWith('/') ? t : t + "/";
+    }
+
+    /// <summary>Number of active POWER outputs; Tasmota names a single output "POWER", else "POWER1..n".</summary>
+    public int PowerCount => Relays.Count(r => r is 1 or 2);
+
+    public string PowerKey(int index) => PowerCount == 1 ? "POWER" : $"POWER{index}";
+}
+
+/// <summary>
+/// Adapter for stock Tasmota firmware (most Sonoff devices after flashing) using Tasmota's
+/// native MQTT discovery. No Tasmota-side configuration is needed besides the MQTT broker address.
+/// </summary>
+public sealed class TasmotaAdapter(IMqttConnection mqtt) : IDeviceAdapter
+{
+    public const string AdapterId = "tasmota";
+    public string Id => AdapterId;
+
+    private static readonly Dictionary<string, string> Units = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["Power"] = "W", ["ApparentPower"] = "VA", ["ReactivePower"] = "var", ["Voltage"] = "V", ["Current"] = "A",
+        ["Total"] = "kWh", ["Today"] = "kWh", ["Yesterday"] = "kWh", ["Humidity"] = "%", ["Pressure"] = "hPa",
+        ["Illuminance"] = "lx", ["CarbonDioxide"] = "ppm", ["Factor"] = "",
+    };
+    private static readonly HashSet<string> SkipKeys = new(StringComparer.OrdinalIgnoreCase) { "Time", "TempUnit", "PressureUnit", "TotalStartTime", "Period" };
+
+    private readonly ConcurrentDictionary<string, Entry> _devices = new(StringComparer.Ordinal);
+    private IAdapterContext? _ctx;
+    private long _messages;
+
+    public static string DeviceIdFor(string mac) => $"{AdapterId}:{mac.ToUpperInvariant()}";
+
+    public async Task StartAsync(IAdapterContext context, CancellationToken cancellationToken)
+    {
+        _ctx = context;
+        await mqtt.SubscribeAsync("tasmota/discovery/+/config", OnConfigAsync, cancellationToken).ConfigureAwait(false);
+        await mqtt.SubscribeAsync("tasmota/discovery/+/sensors", OnSensorsConfigAsync, cancellationToken).ConfigureAwait(false);
+    }
+
+    public static TasmotaDevice? ParseConfig(string payload)
+    {
+        JsonObject? j;
+        try { j = JsonNode.Parse(payload) as JsonObject; }
+        catch (JsonException) { return null; }
+        if (j is null || j["mac"]?.ToString() is not { } mac || j["t"]?.ToString() is not { } topic) return null;
+        var fn = (j["fn"] as JsonArray)?.Select(n => n?.ToString() ?? "").ToArray() ?? [];
+        return new TasmotaDevice
+        {
+            Mac = mac.ToUpperInvariant(),
+            Topic = topic,
+            FullTopic = j["ft"]?.ToString() ?? "%prefix%/%topic%/",
+            Prefixes = (j["tp"] as JsonArray)?.Select(n => n!.ToString()).ToArray() is { Length: >= 3 } tp ? tp : ["cmnd", "stat", "tele"],
+            Name = j["dn"]?.ToString() ?? fn.FirstOrDefault(f => f.Length > 0) ?? topic,
+            Hostname = j["hn"]?.ToString(),
+            Model = j["md"]?.ToString(),
+            Firmware = j["sw"]?.ToString(),
+            Ip = j["ip"]?.ToString(),
+            Online = j["onln"]?.ToString() ?? "Online",
+            Offline = j["ofln"]?.ToString() ?? "Offline",
+            Relays = (j["rl"] as JsonArray)?.Select(n => n is JsonValue v && v.TryGetValue<int>(out var i) ? i : 0).ToArray() ?? [],
+            LightSubtype = j["lt_st"] is JsonValue lv && lv.TryGetValue<int>(out var lt) ? lt : 0,
+            FriendlyNames = fn,
+        };
+    }
+
+    private async Task OnConfigAsync(MqttMessage msg)
+    {
+        Interlocked.Increment(ref _messages);
+        var mac = msg.Topic.Split('/')[2].ToUpperInvariant();
+        var id = DeviceIdFor(mac);
+        if (msg.Payload.Length == 0)
+        {
+            if (_devices.TryRemove(id, out _)) await _ctx!.DeviceRemovedAsync(id).ConfigureAwait(false);
+            return;
+        }
+        var cfg = ParseConfig(msg.PayloadText);
+        if (cfg is null)
+        {
+            _ctx!.Logger.LogWarning("Malformed Tasmota discovery on {Topic}", msg.Topic);
+            return;
+        }
+
+        var isNew = false;
+        var entry = _devices.AddOrUpdate(id, _ => { isNew = true; return new Entry(cfg); }, (_, e) => { e.Config = cfg; return e; });
+        await _ctx!.DeviceDiscoveredAsync(BuildDescriptor(id, entry)).ConfigureAwait(false);
+        if (!isNew) return;
+
+        await mqtt.SubscribeAsync(cfg.TeleTopic("LWT"), m =>
+        {
+            var c = entry.Config;
+            if (m.PayloadText == c.Online) return _ctx.AvailabilityChangedAsync(id, true).AsTask();
+            if (m.PayloadText == c.Offline) return _ctx.AvailabilityChangedAsync(id, false).AsTask();
+            return Task.CompletedTask;
+        }).ConfigureAwait(false);
+        await mqtt.SubscribeAsync(cfg.StatTopic("RESULT"), m => OnStateJsonAsync(id, m)).ConfigureAwait(false);
+        await mqtt.SubscribeAsync(cfg.TeleTopic("STATE"), m => OnStateJsonAsync(id, m)).ConfigureAwait(false);
+        await mqtt.SubscribeAsync(cfg.TeleTopic("SENSOR"), m => OnSensorJsonAsync(id, m)).ConfigureAwait(false);
+        await mqtt.SubscribeAsync(cfg.StatTopic("+"), m => OnStatPowerAsync(id, m)).ConfigureAwait(false);
+    }
+
+    private async Task OnSensorsConfigAsync(MqttMessage msg)
+    {
+        Interlocked.Increment(ref _messages);
+        var id = DeviceIdFor(msg.Topic.Split('/')[2]);
+        if (!_devices.TryGetValue(id, out var entry) || msg.Payload.Length == 0) return;
+        try
+        {
+            if (JsonNode.Parse(msg.PayloadText)?["sn"] is not JsonObject sn) return;
+            var values = FlattenSensors(sn);
+            lock (entry) entry.SensorKeys = values.Keys.Order(StringComparer.Ordinal).ToArray();
+            entry.TempUnit = sn["TempUnit"]?.ToString() ?? "C";
+            await _ctx!.DeviceDiscoveredAsync(BuildDescriptor(id, entry)).ConfigureAwait(false);
+            await _ctx.StateChangedAsync(id, values.ToDictionary(kv => Capability.MakeId(kv.Key, CapabilityKinds.Measurement), kv => (object?)kv.Value)).ConfigureAwait(false);
+        }
+        catch (JsonException ex)
+        {
+            _ctx!.Logger.LogWarning(ex, "Malformed Tasmota sensors discovery on {Topic}", msg.Topic);
+        }
+    }
+
+    /// <summary>ENERGY.Power -> "energy_power", AM2301.Temperature -> "am2301_temperature".</summary>
+    public static Dictionary<string, double> FlattenSensors(JsonObject sn)
+    {
+        var result = new Dictionary<string, double>(StringComparer.Ordinal);
+        foreach (var (group, node) in sn)
+        {
+            if (SkipKeys.Contains(group) || node is not JsonObject obj) continue;
+            foreach (var (key, value) in obj)
+            {
+                if (SkipKeys.Contains(key) || value is not JsonValue v || !v.TryGetValue<double>(out var d)) continue;
+                result[HaDiscovery.Sanitize($"{group}_{key}")] = d;
+            }
+        }
+        return result;
+    }
+
+    private Task OnSensorJsonAsync(string id, MqttMessage m)
+    {
+        Interlocked.Increment(ref _messages);
+        try
+        {
+            if (JsonNode.Parse(m.PayloadText) is not JsonObject sn) return Task.CompletedTask;
+            var values = FlattenSensors(sn);
+            return _ctx!.StateChangedAsync(id, values.ToDictionary(kv => Capability.MakeId(kv.Key, CapabilityKinds.Measurement), kv => (object?)kv.Value)).AsTask();
+        }
+        catch (JsonException) { return Task.CompletedTask; }
+    }
+
+    private Task OnStatPowerAsync(string id, MqttMessage m)
+    {
+        // stat/<topic>/POWER or POWERn with plain ON/OFF payload.
+        var key = m.Topic[(m.Topic.LastIndexOf('/') + 1)..];
+        if (!key.StartsWith("POWER", StringComparison.Ordinal) || !_devices.TryGetValue(id, out var entry)) return Task.CompletedTask;
+        Interlocked.Increment(ref _messages);
+        var changes = ParseState(entry.Config, new JsonObject { [key] = m.PayloadText });
+        return changes.Count == 0 ? Task.CompletedTask : _ctx!.StateChangedAsync(id, changes).AsTask();
+    }
+
+    private Task OnStateJsonAsync(string id, MqttMessage m)
+    {
+        Interlocked.Increment(ref _messages);
+        if (!_devices.TryGetValue(id, out var entry)) return Task.CompletedTask;
+        try
+        {
+            if (JsonNode.Parse(m.PayloadText) is not JsonObject j) return Task.CompletedTask;
+            var changes = ParseState(entry.Config, j);
+            return changes.Count == 0 ? Task.CompletedTask : _ctx!.StateChangedAsync(id, changes).AsTask();
+        }
+        catch (JsonException) { return Task.CompletedTask; }
+    }
+
+    public static Dictionary<string, object?> ParseState(TasmotaDevice cfg, JsonObject j)
+    {
+        var changes = new Dictionary<string, object?>();
+        var n = 0;
+        string? lightComponent = null;
+        for (var i = 0; i < cfg.Relays.Length; i++)
+        {
+            if (cfg.Relays[i] is not (1 or 2)) continue;
+            n++;
+            var component = ComponentFor(cfg, i, n);
+            if (cfg.Relays[i] == 2) lightComponent ??= component;
+            if (j[cfg.PowerKey(n)]?.ToString() is { } p)
+                changes[Capability.MakeId(component, CapabilityKinds.OnOff)] = p == "ON";
+        }
+        if (lightComponent is not null)
+        {
+            if (j["Dimmer"] is JsonValue d && d.TryGetValue<double>(out var dim))
+                changes[Capability.MakeId(lightComponent, CapabilityKinds.Brightness)] = dim;
+            if (j["CT"] is JsonValue ct && ct.TryGetValue<double>(out var mireds) && cfg.LightSubtype is 2 or 5)
+                changes[Capability.MakeId(lightComponent, CapabilityKinds.ColorTemperature)] = mireds;
+            if (cfg.LightSubtype >= 3 && j["Color"]?.ToString() is { } color && TryParseColor(color, out var rgb))
+                changes[Capability.MakeId(lightComponent, CapabilityKinds.ColorRgb)] = rgb;
+        }
+        return changes;
+    }
+
+    private static bool TryParseColor(string s, out RgbColor rgb)
+    {
+        rgb = default;
+        if (s.Contains(','))
+        {
+            var p = s.Split(',');
+            if (p.Length < 3 || !byte.TryParse(p[0], out var r) || !byte.TryParse(p[1], out var g) || !byte.TryParse(p[2], out var b)) return false;
+            rgb = new RgbColor(r, g, b);
+            return true;
+        }
+        return s.Length >= 6 && Core.Engine.CapabilityValues.TryParseHex(s[..6], out rgb);
+    }
+
+    private static string ComponentFor(TasmotaDevice cfg, int slot, int n)
+        => cfg.Relays[slot] == 2 ? (cfg.PowerCount == 1 ? "light" : $"light{n}") : (cfg.PowerCount == 1 ? "relay" : $"relay{n}");
+
+    public async Task<CommandResult> ExecuteAsync(DeviceCommand command, DeviceDescriptor device, CancellationToken cancellationToken)
+    {
+        if (!_devices.TryGetValue(command.DeviceId, out var entry)) return CommandResult.Fail("unknown device");
+        var cfg = entry.Config;
+        var cap = device.FindCapability(command.CapabilityId)!;
+        string cmd, payload;
+        switch (cap.Kind)
+        {
+            case CapabilityKinds.OnOff:
+                var index = int.TryParse(new string(cap.Component.Where(char.IsDigit).ToArray()), out var k) ? k : 1;
+                cmd = cfg.PowerKey(index);
+                payload = command.Value is true ? "ON" : "OFF";
+                break;
+            case CapabilityKinds.Brightness:
+                cmd = "Dimmer";
+                payload = ((double)command.Value!).ToString("0", CultureInfo.InvariantCulture);
+                break;
+            case CapabilityKinds.ColorTemperature:
+                cmd = "CT";
+                payload = ((double)command.Value!).ToString("0", CultureInfo.InvariantCulture);
+                break;
+            case CapabilityKinds.ColorRgb:
+                var c = (RgbColor)command.Value!;
+                cmd = "Color";
+                payload = $"{c.R},{c.G},{c.B}";
+                break;
+            default:
+                return CommandResult.Fail("unsupported capability");
+        }
+        await mqtt.PublishAsync(cfg.CommandTopic(cmd), payload, false, cancellationToken).ConfigureAwait(false);
+        return CommandResult.Ok;
+    }
+
+    public AdapterHealth GetHealth()
+        => mqtt.IsConnected
+            ? AdapterHealth.Healthy(_devices.Count, $"{Interlocked.Read(ref _messages)} messages")
+            : new AdapterHealth(HealthStatus.Unhealthy, "MQTT broker disconnected", _devices.Count);
+
+    private static DeviceDescriptor BuildDescriptor(string id, Entry entry)
+    {
+        var cfg = entry.Config;
+        var caps = new List<Capability>();
+        var meta = new Dictionary<string, string> { ["protocol"] = "tasmota", ["topic"] = cfg.Topic };
+        if (cfg.Ip is not null) meta["ip"] = cfg.Ip;
+        var n = 0;
+        for (var i = 0; i < cfg.Relays.Length; i++)
+        {
+            if (cfg.Relays[i] is not (1 or 2)) continue;
+            n++;
+            var component = ComponentFor(cfg, i, n);
+            caps.Add(Capability.Create(component, CapabilityKinds.OnOff, true));
+            if (cfg.FriendlyNames.Length > i && !string.IsNullOrEmpty(cfg.FriendlyNames[i])) meta["name." + component] = cfg.FriendlyNames[i];
+            if (cfg.Relays[i] == 2)
+            {
+                if (cfg.LightSubtype >= 1) caps.Add(Capability.Create(component, CapabilityKinds.Brightness, true, "%", 0, 100));
+                if (cfg.LightSubtype is 2 or 5) caps.Add(Capability.Create(component, CapabilityKinds.ColorTemperature, true, "mired", 153, 500));
+                if (cfg.LightSubtype >= 3) caps.Add(Capability.Create(component, CapabilityKinds.ColorRgb, true));
+            }
+        }
+        string[] sensorKeys;
+        lock (entry) sensorKeys = entry.SensorKeys;
+        foreach (var key in sensorKeys)
+        {
+            var leaf = key[(key.LastIndexOf('_') + 1)..];
+            var unit = leaf.Equals("temperature", StringComparison.OrdinalIgnoreCase) ? "°" + entry.TempUnit
+                : Units.FirstOrDefault(u => u.Key.Equals(leaf, StringComparison.OrdinalIgnoreCase)).Value;
+            caps.Add(Capability.Create(key, CapabilityKinds.Measurement, false, string.IsNullOrEmpty(unit) ? null : unit, deviceClass: leaf));
+        }
+        return new DeviceDescriptor
+        {
+            Id = id,
+            Name = cfg.Name,
+            AdapterId = AdapterId,
+            Manufacturer = "Tasmota",
+            Model = cfg.Model,
+            Firmware = cfg.Firmware,
+            Capabilities = caps,
+            Metadata = meta,
+        };
+    }
+
+    public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+
+    private sealed class Entry(TasmotaDevice config)
+    {
+        public TasmotaDevice Config = config;
+        public string[] SensorKeys = [];
+        public string TempUnit = "C";
+    }
+}

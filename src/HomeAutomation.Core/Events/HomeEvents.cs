@@ -1,0 +1,26 @@
+using System.Text.Json.Serialization;
+using HomeAutomation.Core.Model;
+
+namespace HomeAutomation.Core.Events;
+
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "type")]
+[JsonDerivedType(typeof(DeviceAddedEvent), "device_added")]
+[JsonDerivedType(typeof(DeviceRemovedEvent), "device_removed")]
+[JsonDerivedType(typeof(StateChangedEvent), "state_changed")]
+[JsonDerivedType(typeof(AvailabilityChangedEvent), "availability_changed")]
+[JsonDerivedType(typeof(CommandIssuedEvent), "command_issued")]
+[JsonDerivedType(typeof(AutomationTriggeredEvent), "automation_triggered")]
+public abstract record HomeEvent
+{
+    public DateTimeOffset Timestamp { get; init; } = DateTimeOffset.UtcNow;
+}
+
+public sealed record DeviceAddedEvent(DeviceDescriptor Device) : HomeEvent;
+public sealed record DeviceRemovedEvent(string DeviceId) : HomeEvent;
+
+/// <summary>Only the capabilities whose values actually changed are included.</summary>
+public sealed record StateChangedEvent(string DeviceId, IReadOnlyDictionary<string, object?> Changes) : HomeEvent;
+
+public sealed record AvailabilityChangedEvent(string DeviceId, bool Online) : HomeEvent;
+public sealed record CommandIssuedEvent(DeviceCommand Command, CommandResult Result, string Source) : HomeEvent;
+public sealed record AutomationTriggeredEvent(string AutomationId, string TriggerDeviceId) : HomeEvent;

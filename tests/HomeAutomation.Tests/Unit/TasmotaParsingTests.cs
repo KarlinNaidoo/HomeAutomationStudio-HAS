@@ -1,0 +1,81 @@
+using System.Text.Json.Nodes;
+using HomeAutomation.Adapters.Mqtt;
+using HomeAutomation.Core.Model;
+
+namespace HomeAutomation.Tests.Unit;
+
+public class TasmotaParsingTests
+{
+    private const string Dual = """
+        {"ip":"10.0.0.9","dn":"Garden","fn":["Pump","Lights",null,null,null,null,null,null],"hn":"garden-1234","mac":"dc4f22778899",
+         "md":"Sonoff Dual R2","ofln":"Offline","onln":"Online","sw":"14.4.1","t":"sonoff_garden","ft":"%prefix%/%topic%/",
+         "tp":["cmnd","stat","tele"],"rl":[1,1,0,0,0,0,0,0],"lt_st":0}
+        """;
+
+    [Fact]
+    public void Parses_native_discovery_config()
+    {
+        var d = TasmotaAdapter.ParseConfig(Dual)!;
+        Assert.Equal("DC4F22778899", d.Mac);
+        Assert.Equal("Garden", d.Name);
+        Assert.Equal(2, d.PowerCount);
+        Assert.Equal("cmnd/sonoff_garden/POWER2", d.CommandTopic(d.PowerKey(2)));
+        Assert.Equal("tele/sonoff_garden/LWT", d.TeleTopic("LWT"));
+        Assert.Equal("stat/sonoff_garden/RESULT", d.StatTopic("RESULT"));
+    }
+
+    [Fact]
+    public void Custom_full_topic_is_honoured()
+    {
+        var d = TasmotaAdapter.ParseConfig(Dual.Replace("%prefix%/%topic%/", "home/%topic%/%prefix%/"))!;
+        Assert.Equal("home/sonoff_garden/cmnd/POWER1", d.CommandTopic("POWER1"));
+    }
+
+    [Fact]
+    public void Single_relay_uses_plain_POWER_key()
+    {
+        var d = TasmotaAdapter.ParseConfig(Dual.Replace("[1,1,0", "[1,0,0"))!;
+        Assert.Equal("POWER", d.PowerKey(1));
+        var s = TasmotaAdapter.ParseState(d, JsonNode.Parse("""{"POWER":"ON"}""")!.AsObject());
+        Assert.Equal(true, s["relay:on_off"]);
+    }
+
+    [Fact]
+    public void Multi_relay_state_maps_each_output()
+    {
+        var d = TasmotaAdapter.ParseConfig(Dual)!;
+        var s = TasmotaAdapter.ParseState(d, JsonNode.Parse("""{"POWER1":"ON","POWER2":"OFF"}""")!.AsObject());
+        Assert.Equal(true, s["relay1:on_off"]);
+        Assert.Equal(false, s["relay2:on_off"]);
+    }
+
+    [Fact]
+    public void Rgb_light_state_parses_dimmer_and_colour()
+    {
+        var d = TasmotaAdapter.ParseConfig(Dual.Replace("[1,1,0", "[2,0,0").Replace("\"lt_st\":0", "\"lt_st\":3"))!;
+        var s = TasmotaAdapter.ParseState(d, JsonNode.Parse("""{"POWER":"ON","Dimmer":40,"Color":"255,128,0"}""")!.AsObject());
+        Assert.Equal(true, s["light:on_off"]);
+        Assert.Equal(40.0, s["light:brightness"]);
+        Assert.Equal(new RgbColor(255, 128, 0), s["light:color_rgb"]);
+        var hex = TasmotaAdapter.ParseState(d, JsonNode.Parse("""{"Color":"00FF10"}""")!.AsObject());
+        Assert.Equal(new RgbColor(0, 255, 16), hex["light:color_rgb"]);
+    }
+
+    [Fact]
+    public void Flattens_energy_sensors()
+    {
+        var values = TasmotaAdapter.FlattenSensors(JsonNode.Parse("""
+            {"Time":"x","ENERGY":{"TotalStartTime":"x","Total":1.5,"Power":60,"Voltage":230},"AM2301":{"Temperature":22.1},"TempUnit":"C"}
+            """)!.AsObject());
+        Assert.Equal(1.5, values["energy_total"]);
+        Assert.Equal(60, values["energy_power"]);
+        Assert.Equal(22.1, values["am2301_temperature"]);
+        Assert.False(values.ContainsKey("energy_totalstarttime"));
+    }
+
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("{\"mac\":\"x\"}")]
+    [InlineData("garbage")]
+    public void Malformed_config_is_rejected(string payload) => Assert.Null(TasmotaAdapter.ParseConfig(payload));
+}

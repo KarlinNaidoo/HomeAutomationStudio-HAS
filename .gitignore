@@ -1,0 +1,14 @@
+bin/
+obj/
+node_modules/
+dist/
+__pycache__/
+.pytest_cache/
+.venv/
+*.user
+.vs/
+.vscode/
+.idea/
+TestResults/
+data/
+.env

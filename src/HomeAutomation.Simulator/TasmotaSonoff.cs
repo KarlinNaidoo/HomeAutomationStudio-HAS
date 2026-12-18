@@ -1,0 +1,198 @@
+using System.Globalization;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
+namespace HomeAutomation.Simulator;
+
+public enum SonoffModel { BasicR2, PowR2, Dual, RgbBulb }
+
+/// <summary>
+/// Imitates a Sonoff flashed with Tasmota 14.x using Tasmota's native discovery
+/// (tasmota/discovery/&lt;MAC&gt;/config), default full topic %prefix%/%topic%/.
+/// </summary>
+public sealed class TasmotaSonoff : SimulatedDevice
+{
+    private readonly string _mac;
+    private readonly SonoffModel _model;
+    private readonly bool[] _power;
+    private int _dimmer = 100;
+    private (int R, int G, int B) _color = (255, 255, 255);
+    private double _powerW;
+    private double _energyTotal = 12.345;
+
+    public TasmotaSonoff(string topic, string mac, SonoffModel model)
+    {
+        Topic = topic;
+        _mac = mac.ToUpperInvariant();
+        _model = model;
+        _power = new bool[model == SonoffModel.Dual ? 2 : 1];
+    }
+
+    public string Topic { get; }
+    public override string ClientId => $"DVES_{_mac[^6..]}";
+    public bool Power(int index = 1) => _power[index - 1];
+    public int Dimmer => _dimmer;
+    public (int R, int G, int B) Color => _color;
+
+    /// <summary>Simulated load (W) while the relay is on.</summary>
+    public double LoadWatts { get; set; } = 60;
+
+    protected override (string Topic, string Payload) LastWill => ($"tele/{Topic}/LWT", "Offline");
+    protected override IEnumerable<string> CommandSubscriptions => [$"cmnd/{Topic}/+"];
+
+    private bool IsLight => _model == SonoffModel.RgbBulb;
+    private bool HasEnergy => _model == SonoffModel.PowR2;
+
+    protected override async Task AnnounceAsync()
+    {
+        var rl = new JsonArray();
+        for (var i = 0; i < 8; i++) rl.Add(i < _power.Length ? (IsLight ? 2 : 1) : 0);
+        var fn = new JsonArray();
+        for (var i = 0; i < 8; i++) fn.Add(i < _power.Length ? (_power.Length == 1 ? Name : $"{Name} {i + 1}") : null);
+        var config = new JsonObject
+        {
+            ["ip"] = "192.168.1.50",
+            ["dn"] = Name,
+            ["fn"] = fn,
+            ["hn"] = $"{Topic}-{_mac[^4..]}",
+            ["mac"] = _mac,
+            ["md"] = ModelName,
+            ["ty"] = 0,
+            ["if"] = 0,
+            ["ofln"] = "Offline",
+            ["onln"] = "Online",
+            ["state"] = new JsonArray("OFF", "ON", "TOGGLE", "HOLD"),
+            ["sw"] = "14.4.1",
+            ["t"] = Topic,
+            ["ft"] = "%prefix%/%topic%/",
+            ["tp"] = new JsonArray("cmnd", "stat", "tele"),
+            ["rl"] = rl,
+            ["lt_st"] = IsLight ? 3 : 0,
+            ["so"] = new JsonObject { ["4"] = 0, ["11"] = 0, ["13"] = 0, ["17"] = 0, ["20"] = 0, ["30"] = 0, ["68"] = 0 },
+        };
+        await PublishAsync($"tasmota/discovery/{_mac}/config", config.ToJsonString(), retain: true).ConfigureAwait(false);
+        if (HasEnergy)
+            await PublishAsync($"tasmota/discovery/{_mac}/sensors", new JsonObject { ["sn"] = SensorJson() }.ToJsonString(), retain: true).ConfigureAwait(false);
+        await PublishAsync($"tele/{Topic}/LWT", "Online", retain: true).ConfigureAwait(false);
+        await PublishAsync($"tele/{Topic}/STATE", StateJson().ToJsonString()).ConfigureAwait(false);
+    }
+
+    private string Name => _model switch
+    {
+        SonoffModel.PowR2 => "Geyser",
+        SonoffModel.Dual => "Garden",
+        SonoffModel.RgbBulb => "Lounge Bulb",
+        _ => "Kitchen Light",
+    };
+
+    private string ModelName => _model switch
+    {
+        SonoffModel.PowR2 => "Sonoff Pow R2",
+        SonoffModel.Dual => "Sonoff Dual R2",
+        SonoffModel.RgbBulb => "Sonoff B05",
+        _ => "Sonoff Basic",
+    };
+
+    private string PowerKey(int i) => _power.Length == 1 ? "POWER" : $"POWER{i}";
+
+    private JsonObject StateJson()
+    {
+        var j = new JsonObject { ["Time"] = DateTime.UtcNow.ToString("s", CultureInfo.InvariantCulture), ["Uptime"] = "0T00:01:00" };
+        for (var i = 1; i <= _power.Length; i++) j[PowerKey(i)] = _power[i - 1] ? "ON" : "OFF";
+        if (IsLight)
+        {
+            j["Dimmer"] = _dimmer;
+            j["Color"] = $"{_color.R},{_color.G},{_color.B}";
+        }
+        j["Wifi"] = new JsonObject { ["RSSI"] = 80, ["Signal"] = -60 };
+        return j;
+    }
+
+    private JsonObject SensorJson() => new()
+    {
+        ["Time"] = DateTime.UtcNow.ToString("s", CultureInfo.InvariantCulture),
+        ["ENERGY"] = new JsonObject
+        {
+            ["TotalStartTime"] = "2026-01-01T00:00:00",
+            ["Total"] = Math.Round(_energyTotal, 3),
+            ["Today"] = 0.5,
+            ["Power"] = Math.Round(_powerW, 1),
+            ["Voltage"] = 231,
+            ["Current"] = Math.Round(_powerW / 231, 3),
+        },
+    };
+
+    protected override async Task OnCommandAsync(string topic, string payload)
+    {
+        var cmd = topic[(topic.LastIndexOf('/') + 1)..].ToUpperInvariant();
+        var result = new JsonObject();
+        if (cmd.StartsWith("POWER", StringComparison.Ordinal))
+        {
+            var idx = cmd.Length > 5 && int.TryParse(cmd[5..], out var n) ? n : 1;
+            if (idx < 1 || idx > _power.Length) return;
+            _power[idx - 1] = payload.ToUpperInvariant() switch
+            {
+                "ON" or "1" => true,
+                "OFF" or "0" => false,
+                "TOGGLE" or "2" => !_power[idx - 1],
+                _ => _power[idx - 1],
+            };
+            result[PowerKey(idx)] = _power[idx - 1] ? "ON" : "OFF";
+            await PublishAsync($"stat/{Topic}/{PowerKey(idx)}", _power[idx - 1] ? "ON" : "OFF").ConfigureAwait(false);
+            if (HasEnergy) await UpdateEnergyAsync().ConfigureAwait(false);
+        }
+        else if (cmd == "DIMMER" && IsLight && int.TryParse(payload, out var d))
+        {
+            _dimmer = Math.Clamp(d, 0, 100);
+            _power[0] = _dimmer > 0;
+            result["POWER"] = _power[0] ? "ON" : "OFF";
+            result["Dimmer"] = _dimmer;
+        }
+        else if (cmd == "COLOR" && IsLight)
+        {
+            var parts = payload.TrimStart('#').Split(',');
+            if (parts.Length >= 3)
+                _color = (int.Parse(parts[0], CultureInfo.InvariantCulture), int.Parse(parts[1], CultureInfo.InvariantCulture), int.Parse(parts[2], CultureInfo.InvariantCulture));
+            else if (parts[0].Length >= 6)
+                _color = (Convert.ToInt32(parts[0][..2], 16), Convert.ToInt32(parts[0][2..4], 16), Convert.ToInt32(parts[0][4..6], 16));
+            _power[0] = true;
+            result["POWER"] = "ON";
+            result["Color"] = $"{_color.R},{_color.G},{_color.B}";
+        }
+        else if (cmd == "STATE")
+        {
+            result = StateJson();
+        }
+        else
+        {
+            return;
+        }
+        await PublishAsync($"stat/{Topic}/RESULT", result.ToJsonString()).ConfigureAwait(false);
+    }
+
+    private Task UpdateEnergyAsync()
+    {
+        _powerW = _power[0] ? LoadWatts : 0;
+        return PublishAsync($"tele/{Topic}/SENSOR", SensorJson().ToJsonString());
+    }
+
+    /// <summary>Periodic telemetry, as Tasmota sends every TelePeriod seconds.</summary>
+    public async Task SendTelemetryAsync()
+    {
+        await PublishAsync($"tele/{Topic}/STATE", StateJson().ToJsonString()).ConfigureAwait(false);
+        if (HasEnergy)
+        {
+            _energyTotal += _powerW / 1000 / 360; // 10 s worth of energy
+            await UpdateEnergyAsync().ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Simulates pressing the physical button on the Sonoff.</summary>
+    public async Task PressButtonAsync(int index = 1)
+    {
+        _power[index - 1] = !_power[index - 1];
+        await PublishAsync($"stat/{Topic}/RESULT", new JsonObject { [PowerKey(index)] = _power[index - 1] ? "ON" : "OFF" }.ToJsonString()).ConfigureAwait(false);
+        await PublishAsync($"stat/{Topic}/{PowerKey(index)}", _power[index - 1] ? "ON" : "OFF").ConfigureAwait(false);
+        if (HasEnergy) await UpdateEnergyAsync().ConfigureAwait(false);
+    }
+}
