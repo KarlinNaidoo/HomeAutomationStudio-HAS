@@ -6,12 +6,14 @@ export function Switch({
   label,
   disabled,
   pending,
+  small,
 }: {
   checked: boolean
   onChange: (v: boolean) => void
   label: string
   disabled?: boolean
   pending?: boolean
+  small?: boolean
 }) {
   return (
     <button
@@ -20,7 +22,7 @@ export function Switch({
       aria-checked={checked}
       aria-label={label}
       aria-busy={pending || undefined}
-      className={`switch${checked ? ' on' : ''}${pending ? ' pending' : ''}`}
+      className={`switch${checked ? ' on' : ''}${pending ? ' pending' : ''}${small ? ' small' : ''}`}
       disabled={disabled}
       onClick={(e) => {
         e.stopPropagation()

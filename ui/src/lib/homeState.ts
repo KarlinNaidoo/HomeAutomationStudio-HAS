@@ -159,7 +159,30 @@ function push(list: ActivityEntry[], entry: Omit<ActivityEntry, 'id'>): Activity
 }
 
 export function displayName(state: Pick<HomeState, 'devices' | 'config'>, deviceId: string): string {
-  return state.config.devices[deviceId]?.name ?? state.devices[deviceId]?.descriptor.name ?? deviceId
+  const custom = state.config.devices[deviceId]?.name
+  if (custom) return custom
+  const raw = state.devices[deviceId]?.descriptor.name
+  return raw ? prettyName(raw) : deviceId
+}
+
+const ACRONYMS: Record<string, string> = { led: 'LED', rgb: 'RGB', rgbw: 'RGBW', pir: 'PIR', co2: 'CO2', pi: 'Pi', usb: 'USB', ir: 'IR', ac: 'AC', tv: 'TV' }
+
+/**
+ * Turns firmware-style names into readable ones: "led-strip" -> "LED strip",
+ * "hallway_sensor" -> "Hallway sensor". Names that already look human are kept as they are.
+ */
+export function prettyName(raw: string): string {
+  const trimmed = raw.trim()
+  if (!/[-_]/.test(trimmed) && trimmed !== trimmed.toLowerCase()) return trimmed
+  const words = trimmed.replace(/[-_]+/g, ' ').split(/\s+/).filter(Boolean)
+  if (words.length === 0) return raw
+  return words
+    .map((w, i) => {
+      const lw = w.toLowerCase()
+      if (ACRONYMS[lw]) return ACRONYMS[lw]
+      return i === 0 ? lw.charAt(0).toUpperCase() + lw.slice(1) : lw
+    })
+    .join(' ')
 }
 
 /** The value to show: a pending (just-sent) value wins over the last confirmed one. */

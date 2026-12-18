@@ -10,10 +10,12 @@ import { BarChart } from './components/charts/BarChart'
 import { formatMoney, formatPower } from './lib/format'
 
 const updateDevice = vi.fn((..._args: unknown[]) => Promise.resolve({}))
+const saveRoom = vi.fn((..._args: unknown[]) => Promise.resolve({}))
 vi.mock('./lib/api', () => ({
   ApiError: class extends Error {},
   api: {
     updateDevice: (...args: unknown[]) => updateDevice(...args),
+    saveRoom: (...args: unknown[]) => saveRoom(...args),
     energy: () => Promise.reject(new Error('offline')),
     history: () => Promise.resolve({ points: [] }),
     automations: () => Promise.resolve([]),
@@ -46,39 +48,68 @@ const sensor: DeviceSnapshot = {
   state: { 'temp:measurement': 21.4 },
 }
 
-const config = (adopted: boolean): HomeConfig => ({
+const config = (adopted: boolean, rooms: Record<string, string> = {}): HomeConfig => ({
   ...emptyHome.config,
   rooms: [{ id: 'kitchen', name: 'Kitchen', icon: 'chef', order: 0 }],
   devices: {
     'tasmota:lamp': { name: 'Counter lights', roomId: 'kitchen', adopted, favourite: false, componentNames: {} },
-    'mqtt:sensor': { adopted: true, favourite: false, componentNames: {} },
+    'mqtt:sensor': { roomId: rooms['mqtt:sensor'], adopted: true, favourite: false, componentNames: {} },
   },
 })
 
-function homeWith(adopted = true): HomeState {
+function homeWith(adopted = true, rooms: Record<string, string> = {}): HomeState {
   let s = homeReducer(emptyHome, { type: 'snapshot', devices: [lamp, sensor] })
-  s = homeReducer(s, { type: 'config', config: config(adopted) })
+  s = homeReducer(s, { type: 'config', config: config(adopted, rooms) })
   return s
 }
 
 beforeEach(() => {
   window.location.hash = ''
   updateDevice.mockClear()
+  saveRoom.mockClear()
 })
 
 describe('HomeView', () => {
-  it('shows devices grouped by room with their own names', () => {
-    render(<HomeView home={homeWith()} status="live" onCommand={() => {}} />)
+  it('shows rooms as cards with climate and device chips', () => {
+    render(<HomeView home={homeWith(true, { 'mqtt:sensor': 'kitchen' })} status="live" onCommand={() => {}} />)
     const kitchen = screen.getByRole('region', { name: 'Kitchen' })
-    expect(within(kitchen).getByRole('article', { name: 'Counter lights' })).toBeInTheDocument()
-    expect(screen.getByRole('article', { name: 'Hall sensor' })).toHaveTextContent('21.4')
+    expect(within(kitchen).getByRole('button', { name: 'Open Counter lights' })).toBeInTheDocument()
+    expect(within(kitchen).getByRole('button', { name: 'Open Hall sensor' })).toBeInTheDocument()
+    expect(kitchen).toHaveTextContent('21.4°')
+    expect(screen.getByLabelText('House status')).toHaveTextContent('2/2 online')
     expect(screen.getByRole('status', { name: 'Connection' })).toHaveTextContent(/live/i)
   })
 
-  it('toggles a device from its tile', () => {
+  it('opens a room panel with its devices and goes back to the overview', () => {
+    render(<HomeView home={homeWith()} status="live" onCommand={() => {}} />)
+    expect(screen.getByLabelText('House overview')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Show Kitchen' }))
+    const panel = screen.getByRole('region', { name: 'Kitchen details' })
+    expect(within(panel).getByRole('button', { name: 'Open Counter lights' })).toBeInTheDocument()
+    expect(within(panel).getByText('Online')).toBeInTheDocument()
+    fireEvent.click(within(panel).getByRole('button', { name: 'Back to house overview' }))
+    expect(screen.queryByRole('region', { name: 'Kitchen details' })).not.toBeInTheDocument()
+  })
+
+  it('hides offline devices that are in no room', () => {
+    const h = homeReducer(homeWith(), { type: 'availability_changed', deviceId: 'mqtt:sensor', online: false, timestamp: '2026-12-18T10:01:00Z' })
+    render(<HomeView home={h} status="live" onCommand={() => {}} />)
+    expect(screen.queryByRole('button', { name: 'Open Hall sensor' })).not.toBeInTheDocument()
+    expect(screen.getByLabelText('House status')).toHaveTextContent('1/1 online')
+  })
+
+  it('places unplaced devices in suggested rooms, creating missing rooms', async () => {
+    render(<HomeView home={homeWith()} status="live" onCommand={() => {}} />)
+    fireEvent.click(screen.getByRole('button', { name: /Place 1 in suggested rooms/ }))
+    await vi.waitFor(() => expect(updateDevice).toHaveBeenCalledWith('mqtt:sensor', { roomId: 'hallway' }))
+    expect(saveRoom).toHaveBeenCalledWith(expect.objectContaining({ id: 'hallway', name: 'Hallway' }))
+    expect(updateDevice).not.toHaveBeenCalledWith('tasmota:lamp', expect.anything())
+  })
+
+  it('toggles a device from its room chip', () => {
     const onCommand = vi.fn()
     render(<HomeView home={homeWith()} status="live" onCommand={onCommand} />)
-    fireEvent.click(screen.getByRole('switch', { name: 'Counter lights power' }))
+    fireEvent.click(within(screen.getByRole('region', { name: 'Kitchen' })).getByRole('switch', { name: 'Counter lights power' }))
     expect(onCommand).toHaveBeenCalledWith('tasmota:lamp', 'relay:on_off', true)
   })
 
@@ -155,5 +186,26 @@ describe('small numbers', () => {
     const labels = niceTicks(0, 0.0021).map(formatTick)
     expect(new Set(labels).size).toBe(labels.length)
     expect(labels).toContain('0.002')
+  })
+})
+
+describe('names and rooms', () => {
+  it('prettifies raw firmware names but keeps human ones', async () => {
+    const { prettyName } = await import('./lib/homeState')
+    expect(prettyName('led-strip')).toBe('LED strip')
+    expect(prettyName('hallway-sensor')).toBe('Hallway sensor')
+    expect(prettyName('garage_pi')).toBe('Garage Pi')
+    expect(prettyName('co2_monitor')).toBe('CO2 monitor')
+    expect(prettyName('Lounge LED Strip')).toBe('Lounge LED Strip')
+  })
+
+  it('suggests rooms from the reported area or the device name', async () => {
+    const { suggestRoom } = await import('./lib/rooms')
+    const h = homeWith()
+    expect(suggestRoom(h, 'mqtt:sensor')).toEqual({ roomId: 'hallway', name: 'Hallway', icon: 'home', exists: false })
+    const withArea = homeReducer(h, { type: 'device_added', device: { ...sensor.descriptor, metadata: { area: 'Kitchen' } }, timestamp: 't' })
+    expect(suggestRoom(withArea, 'mqtt:sensor')).toMatchObject({ roomId: 'kitchen', exists: true })
+    const lounge = homeReducer(h, { type: 'device_added', device: { ...sensor.descriptor, id: 'x', name: 'Lounge Bulb' }, timestamp: 't' })
+    expect(suggestRoom(lounge, 'x')).toMatchObject({ roomId: 'living-room', name: 'Living room' })
   })
 })

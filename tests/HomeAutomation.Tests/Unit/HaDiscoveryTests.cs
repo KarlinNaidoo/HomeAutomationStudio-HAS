@@ -46,6 +46,16 @@ public class HaDiscoveryTests
         Assert.Equal("ON", HaDiscovery.ExtractValue("""{"state":"ON","linkquality":90}""", e.ValueJsonPath));
     }
 
+    [Fact]
+    public void Reads_suggested_area_from_device_block()
+    {
+        const string cfg = """
+            {"name":"Temp","stat_t":"k/t","uniq_id":"k_t","dev":{"ids":"k1","name":"Kitchen sensor","sa":"Kitchen"}}
+            """;
+        Assert.Equal("Kitchen", HaDiscovery.Parse("homeassistant", "homeassistant/sensor/k1/t/config", cfg)!.SuggestedArea);
+        Assert.Null(HaDiscovery.Parse("homeassistant", "homeassistant/light/led/strip/config", EsphomeLight)!.SuggestedArea);
+    }
+
     [Theory]
     [InlineData("homeassistant/fan/x/y/config")]          // unsupported component
     [InlineData("homeassistant/light/x/y/state")]         // not a config topic

@@ -55,7 +55,7 @@ export function HomeView({ home, status, onCommand }: { home: HomeState; status:
       onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
       badge={{ home: newCount }}
     >
-      {page === 'home' && <HomePage home={home} onOpen={setOpenId} onCommand={onCommand} />}
+      {page === 'home' && <HomePage home={home} status={status} onOpen={setOpenId} onCommand={onCommand} />}
       {page === 'devices' && <DevicesPage home={home} onOpen={setOpenId} />}
       {page === 'energy' && <EnergyPage home={home} onOpen={setOpenId} />}
       {page === 'automations' && <AutomationsPage home={home} />}

@@ -38,6 +38,8 @@ public sealed record DiscoveredEntity
     public string? Manufacturer { get; init; }
     public string? Model { get; init; }
     public string? Firmware { get; init; }
+    /// <summary>The room or area the device says it is in (<c>device.suggested_area</c>).</summary>
+    public string? SuggestedArea { get; init; }
 }
 
 public static partial class HaDiscovery
@@ -50,7 +52,7 @@ public static partial class HaDiscovery
         ["avty"] = "availability", ["avty_t"] = "availability_topic", ["pl_avail"] = "payload_available",
         ["pl_not_avail"] = "payload_not_available", ["t"] = "topic",
         ["stat_t"] = "state_topic", ["cmd_t"] = "command_topic", ["uniq_id"] = "unique_id", ["obj_id"] = "object_id",
-        ["dev"] = "device", ["ids"] = "identifiers", ["mf"] = "manufacturer", ["mdl"] = "model", ["sw"] = "sw_version",
+        ["dev"] = "device", ["ids"] = "identifiers", ["mf"] = "manufacturer", ["mdl"] = "model", ["sw"] = "sw_version", ["sa"] = "suggested_area",
         ["unit_of_meas"] = "unit_of_measurement", ["dev_cla"] = "device_class", ["val_tpl"] = "value_template",
         ["pl_on"] = "payload_on", ["pl_off"] = "payload_off", ["stat_on"] = "state_on", ["stat_off"] = "state_off",
         ["bri"] = "brightness", ["bri_scl"] = "brightness_scale", ["sup_clrm"] = "supported_color_modes",
@@ -146,6 +148,7 @@ public static partial class HaDiscovery
             Manufacturer = dev is null ? null : Str(dev, "manufacturer"),
             Model = dev is null ? null : Str(dev, "model"),
             Firmware = dev is null ? null : Str(dev, "sw_version"),
+            SuggestedArea = dev is null ? null : Str(dev, "suggested_area"),
         };
     }
 
