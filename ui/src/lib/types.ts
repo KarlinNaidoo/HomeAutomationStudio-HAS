@@ -47,6 +47,7 @@ export type HomeEvent =
   | { type: 'availability_changed'; deviceId: string; online: boolean; timestamp: string }
   | { type: 'command_issued'; command: { deviceId: string; capabilityId: string }; result: { success: boolean; error?: string }; source: string; timestamp: string }
   | { type: 'automation_triggered'; automationId: string; triggerDeviceId: string; timestamp: string }
+  | { type: 'home_config_changed'; timestamp: string }
 
 export interface StateMatch {
   deviceId: string
@@ -64,4 +65,51 @@ export interface AutomationRule {
   conditions: StateMatch[]
   actions: { deviceId: string; capabilityId: string; value: StateValue; delayMs?: number }[]
   cooldownMs: number
+}
+
+export interface Room {
+  id: string
+  name: string
+  icon: string
+  order: number
+}
+
+export interface DeviceMeta {
+  name?: string
+  roomId?: string
+  icon?: string
+  adopted: boolean
+  favourite: boolean
+  componentNames: Record<string, string>
+}
+
+export interface HomeSettings {
+  homeName: string
+  tariffPerKwh: number
+  currency: string
+  timeZone: string
+}
+
+export interface HomeConfig {
+  rooms: Room[]
+  devices: Record<string, DeviceMeta>
+  settings: HomeSettings
+}
+
+export interface HistoryPoint {
+  time: string
+  value: number | string | null
+  min?: number
+  max?: number
+}
+
+export interface EnergySummary {
+  historyAvailable: boolean
+  today: string
+  powerNowW: number
+  todayKwh: number
+  todayCost: number
+  tariffPerKwh: number
+  currency: string
+  meters: { deviceId: string; name: string; powerW?: number | null; days: { date: string; kwh: number }[] }[]
 }

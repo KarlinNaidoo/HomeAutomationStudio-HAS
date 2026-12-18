@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { emptyHome, groupByComponent, homeReducer } from './homeState'
+import { displayName, effectiveValue, emptyHome, groupByComponent, homeReducer, isPending } from './homeState'
 import type { DeviceDescriptor, DeviceSnapshot } from './types'
 
 const strip: DeviceDescriptor = {
@@ -38,7 +38,7 @@ describe('homeReducer', () => {
     const again = homeReducer(s, { type: 'availability_changed', deviceId: 'mqtt:strip', online: false, timestamp: ts })
     expect(s.devices['mqtt:strip'].online).toBe(false)
     expect(again).toBe(s)
-    expect(s.activity[0].text).toBe('LED Strip is offline')
+    expect(s.activity[0].text).toBe('LED Strip went offline')
   })
 
   it('re-discovery keeps state for capabilities that still exist', () => {
@@ -55,10 +55,10 @@ describe('homeReducer', () => {
 
   it('caps the activity log', () => {
     let s = homeReducer(emptyHome, { type: 'snapshot', devices: [snap] })
-    for (let i = 0; i < 80; i++)
+    for (let i = 0; i < 130; i++)
       s = homeReducer(s, { type: 'automation_triggered', automationId: `a${i}`, triggerDeviceId: 'x', timestamp: ts })
-    expect(s.activity).toHaveLength(50)
-    expect(s.activity[0].text).toContain('a79')
+    expect(s.activity).toHaveLength(100)
+    expect(s.activity[0].text).toContain('a129')
   })
 
   it('logs failed commands with the error', () => {
@@ -70,7 +70,61 @@ describe('homeReducer', () => {
       source: 'api',
       timestamp: ts,
     })
-    expect(s.activity[0]).toMatchObject({ ok: false, text: 'LED Strip: device is offline' })
+    expect(s.activity[0]).toMatchObject({ kind: 'error', text: 'LED Strip: device is offline' })
+  })
+})
+
+describe('optimistic commands', () => {
+  const base = () => homeReducer(emptyHome, { type: 'snapshot', devices: [snap] })
+
+  it('shows the sent value at once and clears it when the device confirms', () => {
+    let s = homeReducer(base(), { type: 'optimistic', deviceId: 'mqtt:strip', capabilityId: 'led:on_off', value: true, now: 0 })
+    expect(effectiveValue(s, 'mqtt:strip', 'led:on_off')).toBe(true)
+    expect(isPending(s, 'mqtt:strip', 'led:on_off')).toBe(true)
+    s = homeReducer(s, { type: 'state_changed', deviceId: 'mqtt:strip', changes: { 'led:on_off': true }, timestamp: ts })
+    expect(isPending(s, 'mqtt:strip', 'led:on_off')).toBe(false)
+    expect(effectiveValue(s, 'mqtt:strip', 'led:on_off')).toBe(true)
+  })
+
+  it('reverts when the command fails', () => {
+    let s = homeReducer(base(), { type: 'optimistic', deviceId: 'mqtt:strip', capabilityId: 'led:on_off', value: true, now: 0 })
+    s = homeReducer(s, {
+      type: 'command_issued',
+      command: { deviceId: 'mqtt:strip', capabilityId: 'led:on_off' },
+      result: { success: false, error: 'timeout' },
+      source: 'api',
+      timestamp: ts,
+    })
+    expect(effectiveValue(s, 'mqtt:strip', 'led:on_off')).toBe(false)
+  })
+
+  it('expires values the device never confirmed', () => {
+    let s = homeReducer(base(), { type: 'optimistic', deviceId: 'mqtt:strip', capabilityId: 'led:on_off', value: true, now: 1000 })
+    expect(homeReducer(s, { type: 'expire_pending', now: 2000, maxAgeMs: 4000 })).toBe(s)
+    s = homeReducer(s, { type: 'expire_pending', now: 6000, maxAgeMs: 4000 })
+    expect(effectiveValue(s, 'mqtt:strip', 'led:on_off')).toBe(false)
+  })
+
+  it('clear_pending drops one value', () => {
+    let s = homeReducer(base(), { type: 'optimistic', deviceId: 'mqtt:strip', capabilityId: 'led:on_off', value: true, now: 0 })
+    s = homeReducer(s, { type: 'clear_pending', deviceId: 'mqtt:strip', capabilityId: 'led:on_off' })
+    expect(s.pending).toEqual({})
+  })
+})
+
+describe('discovery and names', () => {
+  it('marks newly discovered devices as fresh once', () => {
+    let s = homeReducer(emptyHome, { type: 'device_added', device: strip, timestamp: ts })
+    s = homeReducer(s, { type: 'device_added', device: strip, timestamp: ts })
+    expect(s.fresh).toEqual(['mqtt:strip'])
+    expect(s.activity.filter((a) => a.kind === 'discovered')).toHaveLength(1)
+  })
+
+  it('uses the name the user gave the device', () => {
+    let s = homeReducer(emptyHome, { type: 'snapshot', devices: [snap] })
+    expect(displayName(s, 'mqtt:strip')).toBe('LED Strip')
+    s = homeReducer(s, { type: 'config', config: { ...emptyHome.config, devices: { 'mqtt:strip': { name: 'Desk glow', adopted: true, favourite: false, componentNames: {} } } } })
+    expect(displayName(s, 'mqtt:strip')).toBe('Desk glow')
   })
 })
 

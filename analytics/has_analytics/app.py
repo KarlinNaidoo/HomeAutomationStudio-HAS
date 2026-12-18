@@ -85,6 +85,22 @@ def create_app(store: Store | None = None, nats_url: str | None = None, subject_
             raise HTTPException(404, "no energy data for this device")
         return {"deviceId": device_id, "hours": hours, "kwh": round(kwh, 4)}
 
+    @app.get("/energy/{device_id}/daily")
+    async def energy_daily(
+        device_id: str,
+        capability: str = "energy_total:measurement",
+        days: int = Query(7, ge=1, le=366),
+        tz: str = "Africa/Johannesburg",
+    ):
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+        try:
+            ZoneInfo(tz)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise HTTPException(400, "unknown time zone")
+        await state["writer"].flush()
+        return {"deviceId": device_id, "days": await state["store"].energy_daily(device_id, capability, days, tz)}
+
     return app
 
 

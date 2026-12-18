@@ -1,92 +1,159 @@
-import { describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen, within } from '@testing-library/react'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { HomeView } from './App'
-import { emptyHome, homeReducer } from './lib/homeState'
-import type { DeviceSnapshot } from './lib/types'
-import { parseValue, slug } from './components/AutomationsView'
+import { emptyHome, homeReducer, type HomeState } from './lib/homeState'
+import type { DeviceSnapshot, HomeConfig } from './lib/types'
+import { describeAction, describeMatch } from './pages/AutomationsPage'
+import { niceTicks } from './components/charts/useSize'
+import { LineChart } from './components/charts/LineChart'
+import { BarChart } from './components/charts/BarChart'
+import { formatMoney, formatPower } from './lib/format'
 
-const devices: DeviceSnapshot[] = [
-  {
-    descriptor: {
-      id: 'mqtt:strip',
-      name: 'led-strip',
-      adapterId: 'mqtt',
-      model: 'esp32-s3',
-      capabilities: [
-        { id: 'led_strip:on_off', kind: 'on_off', component: 'led_strip', writable: true },
-        { id: 'led_strip:brightness', kind: 'brightness', component: 'led_strip', writable: true, min: 0, max: 100, unit: '%' },
-        { id: 'led_strip:color_rgb', kind: 'color_rgb', component: 'led_strip', writable: true },
-        { id: 'led_strip:effect', kind: 'effect', component: 'led_strip', writable: true, options: ['None', 'Rainbow'] },
-        { id: 'wifi_signal:measurement', kind: 'measurement', component: 'wifi_signal', writable: false, unit: 'dBm' },
-      ],
-      metadata: { 'name.led_strip': 'LED Strip' },
-    },
-    online: true,
-    lastSeen: '',
-    state: { 'led_strip:on_off': false, 'led_strip:brightness': 50, 'led_strip:color_rgb': '#ff0000', 'wifi_signal:measurement': -58 },
+const updateDevice = vi.fn((..._args: unknown[]) => Promise.resolve({}))
+vi.mock('./lib/api', () => ({
+  ApiError: class extends Error {},
+  api: {
+    updateDevice: (...args: unknown[]) => updateDevice(...args),
+    energy: () => Promise.reject(new Error('offline')),
+    history: () => Promise.resolve({ points: [] }),
+    automations: () => Promise.resolve([]),
+    home: () => Promise.reject(new Error('n/a')),
   },
-  {
-    descriptor: {
-      id: 'tasmota:K',
-      name: 'Kitchen Light',
-      adapterId: 'tasmota',
-      model: 'Sonoff Basic',
-      capabilities: [{ id: 'relay:on_off', kind: 'on_off', component: 'relay', writable: true }],
-      metadata: {},
-    },
-    online: false,
-    lastSeen: '',
-    state: { 'relay:on_off': true },
-  },
-]
+}))
 
-const home = homeReducer(emptyHome, { type: 'snapshot', devices })
+const lamp: DeviceSnapshot = {
+  descriptor: {
+    id: 'tasmota:lamp',
+    name: 'Sonoff Basic',
+    adapterId: 'tasmota',
+    capabilities: [{ id: 'relay:on_off', kind: 'on_off', component: 'relay', writable: true }],
+    metadata: {},
+  },
+  online: true,
+  lastSeen: '2026-12-18T10:00:00Z',
+  state: { 'relay:on_off': false },
+}
+const sensor: DeviceSnapshot = {
+  descriptor: {
+    id: 'mqtt:sensor',
+    name: 'Hall sensor',
+    adapterId: 'mqtt',
+    capabilities: [{ id: 'temp:measurement', kind: 'measurement', component: 'temp', writable: false, unit: '°C', deviceClass: 'temperature' }],
+    metadata: {},
+  },
+  online: true,
+  lastSeen: '2026-12-18T10:00:00Z',
+  state: { 'temp:measurement': 21.4 },
+}
+
+const config = (adopted: boolean): HomeConfig => ({
+  ...emptyHome.config,
+  rooms: [{ id: 'kitchen', name: 'Kitchen', icon: 'chef', order: 0 }],
+  devices: {
+    'tasmota:lamp': { name: 'Counter lights', roomId: 'kitchen', adopted, favourite: false, componentNames: {} },
+    'mqtt:sensor': { adopted: true, favourite: false, componentNames: {} },
+  },
+})
+
+function homeWith(adopted = true): HomeState {
+  let s = homeReducer(emptyHome, { type: 'snapshot', devices: [lamp, sensor] })
+  s = homeReducer(s, { type: 'config', config: config(adopted) })
+  return s
+}
+
+beforeEach(() => {
+  window.location.hash = ''
+  updateDevice.mockClear()
+})
 
 describe('HomeView', () => {
-  it('renders every device with its live state', () => {
-    render(<HomeView home={home} status="live" onCommand={() => {}} />)
-    expect(screen.getByRole('status', { name: 'Connection' })).toHaveTextContent('Live')
-    expect(screen.getByText('2 devices, 1 offline')).toBeInTheDocument()
-    const strip = screen.getByRole('article', { name: 'led-strip' })
-    expect(within(strip).getByText('LED Strip')).toBeInTheDocument()
-    expect(within(strip).getByTestId('reading-wifi_signal:measurement')).toHaveTextContent('-58 dBm')
-    expect(within(strip).getByRole('switch')).toHaveAttribute('aria-checked', 'false')
-    expect(within(strip).getByLabelText('led_strip colour')).toHaveValue('#ff0000')
+  it('shows devices grouped by room with their own names', () => {
+    render(<HomeView home={homeWith()} status="live" onCommand={() => {}} />)
+    const kitchen = screen.getByRole('region', { name: 'Kitchen' })
+    expect(within(kitchen).getByRole('article', { name: 'Counter lights' })).toBeInTheDocument()
+    expect(screen.getByRole('article', { name: 'Hall sensor' })).toHaveTextContent('21.4')
+    expect(screen.getByRole('status', { name: 'Connection' })).toHaveTextContent(/live/i)
   })
 
-  it('sends commands from controls', () => {
+  it('toggles a device from its tile', () => {
     const onCommand = vi.fn()
-    render(<HomeView home={home} status="live" onCommand={onCommand} />)
-    const strip = screen.getByRole('article', { name: 'led-strip' })
-    fireEvent.click(within(strip).getByRole('switch'))
-    expect(onCommand).toHaveBeenCalledWith('mqtt:strip', 'led_strip:on_off', true)
-    fireEvent.change(within(strip).getByLabelText('led_strip effect'), { target: { value: 'Rainbow' } })
-    expect(onCommand).toHaveBeenCalledWith('mqtt:strip', 'led_strip:effect', 'Rainbow')
+    render(<HomeView home={homeWith()} status="live" onCommand={onCommand} />)
+    fireEvent.click(screen.getByRole('switch', { name: 'Counter lights power' }))
+    expect(onCommand).toHaveBeenCalledWith('tasmota:lamp', 'relay:on_off', true)
   })
 
-  it('disables controls of offline devices', () => {
-    render(<HomeView home={home} status="reconnecting" onCommand={() => {}} />)
-    const kitchen = screen.getByRole('article', { name: 'Kitchen Light' })
-    expect(within(kitchen).getByRole('switch')).toBeDisabled()
-    expect(within(kitchen).getByText('Offline')).toBeInTheDocument()
-    expect(screen.getByRole('status', { name: 'Connection' })).toHaveTextContent('Reconnecting')
+  it('offers new devices in the discovery tray and adds them to a room', () => {
+    render(<HomeView home={homeWith(false)} status="live" onCommand={() => {}} />)
+    const tray = screen.getByRole('region', { name: 'New devices' })
+    expect(tray).toHaveTextContent('1 new device found')
+    fireEvent.change(within(tray).getByLabelText('Room for Counter lights'), { target: { value: 'kitchen' } })
+    fireEvent.click(within(tray).getByRole('button', { name: 'Add' }))
+    expect(updateDevice).toHaveBeenCalledWith('tasmota:lamp', { adopted: true, roomId: 'kitchen' })
   })
 
-  it('shows a helpful empty state', () => {
-    render(<HomeView home={emptyHome} status="live" onCommand={() => {}} />)
-    expect(screen.getByText(/No devices yet/)).toBeInTheDocument()
+  it('opens the device drawer with controls and history', async () => {
+    render(<HomeView home={homeWith()} status="live" onCommand={() => {}} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Open Hall sensor' }))
+    const drawer = screen.getByRole('dialog', { name: 'Hall sensor details' })
+    expect(within(drawer).getByLabelText('Room')).toBeInTheDocument()
+    expect(await within(drawer).findByRole('img', { name: /^Temperature, latest 21.4/ })).toBeInTheDocument()
+    fireEvent.click(within(drawer).getByRole('button', { name: 'Close' }))
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  })
+
+  it('navigates between pages and switches theme', () => {
+    render(<HomeView home={homeWith()} status="reconnecting" onCommand={() => {}} />)
+    fireEvent.click(screen.getByRole('button', { name: /devices/i }))
+    expect(window.location.hash).toBe('#/devices')
+    expect(screen.getByRole('heading', { level: 1, name: 'Devices' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Switch to light theme' }))
+    expect(document.documentElement.dataset.theme).toBe('light')
   })
 })
 
-describe('automation form helpers', () => {
-  it('parses values', () => {
-    expect(parseValue('on')).toBe(true)
-    expect(parseValue('false')).toBe(false)
-    expect(parseValue('21.5')).toBe(21.5)
-    expect(parseValue('#ff0000')).toBe('#ff0000')
+describe('automation sentences', () => {
+  it('reads like plain English', () => {
+    const h = homeWith()
+    expect(describeMatch(h, { deviceId: 'mqtt:sensor', capabilityId: 'temp:measurement', above: 25 })).toBe('Hall sensor temp rises above 25 °C')
+    expect(describeAction(h, { deviceId: 'tasmota:lamp', capabilityId: 'relay:on_off', value: true, delayMs: 5000 })).toBe('turn on Counter lights after 5s')
   })
-  it('slugs names', () => {
-    expect(slug('Hallway Motion Light!')).toBe('hallway-motion-light')
-    expect(slug('!!!')).toBe('automation')
+})
+
+describe('charts', () => {
+  it('picks round axis ticks', () => {
+    expect(niceTicks(0, 37)).toEqual([0, 10, 20, 30, 40])
+    expect(niceTicks(18.2, 23.9)).toEqual([18, 20, 22, 24])
+  })
+
+  it('draws a line chart and an empty state', () => {
+    const { rerender } = render(<LineChart points={[]} label="Temp" formatValue={String} />)
+    expect(screen.getByText('No history yet')).toBeInTheDocument()
+    rerender(<LineChart points={[{ t: 0, v: 1 }, { t: 60_000, v: 3 }]} label="Temp" formatValue={(v) => `${v} °C`} />)
+    expect(screen.getByRole('img', { name: 'Temp, latest 3 °C' })).toBeInTheDocument()
+  })
+
+  it('labels each bar for screen readers', () => {
+    render(<BarChart bars={[{ key: 'a', label: 'Mon', value: 2 }, { key: 'b', label: 'Tue', value: 5 }]} label="Daily kWh" formatValue={(v) => `${v} kWh`} />)
+    expect(screen.getByLabelText('Tue: 5 kWh')).toBeInTheDocument()
+  })
+})
+
+describe('formatting', () => {
+  it('formats rands and watts', () => {
+    expect(formatMoney(12.5)).toMatch(/R\s?12[,.]50/)
+    expect(formatPower(60)).toBe('60 W')
+    expect(formatPower(3000)).toBe('3.0 kW')
+  })
+})
+
+describe('small numbers', () => {
+  it('keeps tiny kWh readable', async () => {
+    const { formatKwh } = await import('./lib/format')
+    const { formatTick } = await import('./components/charts/useSize')
+    expect(formatKwh(0.0021)).toBe('0.002 kWh')
+    expect(formatKwh(2.345)).toBe('2.35 kWh')
+    const labels = niceTicks(0, 0.0021).map(formatTick)
+    expect(new Set(labels).size).toBe(labels.length)
+    expect(labels).toContain('0.002')
   })
 })

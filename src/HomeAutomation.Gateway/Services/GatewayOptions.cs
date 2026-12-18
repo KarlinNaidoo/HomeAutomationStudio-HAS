@@ -6,6 +6,8 @@ public sealed class GatewayOptions
     public NatsSection Nats { get; set; } = new();
     /// <summary>Folder for automations and other local state.</summary>
     public string DataPath { get; set; } = "data";
+    /// <summary>Base URL of the analytics service (history, energy). Empty disables history in the UI.</summary>
+    public string? AnalyticsUrl { get; set; }
     public bool EnableMqttDiscoveryAdapter { get; set; } = true;
     public bool EnableTasmotaAdapter { get; set; } = true;
 

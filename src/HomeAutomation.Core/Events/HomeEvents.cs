@@ -10,6 +10,7 @@ namespace HomeAutomation.Core.Events;
 [JsonDerivedType(typeof(AvailabilityChangedEvent), "availability_changed")]
 [JsonDerivedType(typeof(CommandIssuedEvent), "command_issued")]
 [JsonDerivedType(typeof(AutomationTriggeredEvent), "automation_triggered")]
+[JsonDerivedType(typeof(HomeConfigChangedEvent), "home_config_changed")]
 public abstract record HomeEvent
 {
     public DateTimeOffset Timestamp { get; init; } = DateTimeOffset.UtcNow;
@@ -24,3 +25,6 @@ public sealed record StateChangedEvent(string DeviceId, IReadOnlyDictionary<stri
 public sealed record AvailabilityChangedEvent(string DeviceId, bool Online) : HomeEvent;
 public sealed record CommandIssuedEvent(DeviceCommand Command, CommandResult Result, string Source) : HomeEvent;
 public sealed record AutomationTriggeredEvent(string AutomationId, string TriggerDeviceId) : HomeEvent;
+
+/// <summary>Rooms, device names/placement or home settings changed; clients refetch /api/home.</summary>
+public sealed record HomeConfigChangedEvent : HomeEvent;

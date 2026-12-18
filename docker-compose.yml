@@ -52,6 +52,7 @@ services:
     environment:
       Gateway__Mqtt__Host: mqtt
       Gateway__Nats__Url: nats://nats:4222
+      Gateway__AnalyticsUrl: http://analytics:8090
     volumes:
       - core-data:/data
     depends_on:

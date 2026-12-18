@@ -54,3 +54,18 @@ async def test_energy_from_total_counter(client):
 
 async def test_rejects_bad_query(client):
     assert (await client.get("/history/a/b", params={"hours": -1})).status_code == 422
+
+
+async def test_energy_daily_buckets_by_local_day(client):
+    from zoneinfo import ZoneInfo
+
+    tz = ZoneInfo("Africa/Johannesburg")
+    now = datetime.now(tz)
+    start_today = now.replace(hour=0, minute=30, second=0, microsecond=0)
+    yesterday = start_today - timedelta(days=1)
+    for t, total in [(yesterday, 10.0), (yesterday + timedelta(hours=5), 12.0), (start_today, 12.5), (start_today + timedelta(minutes=10), 13.0)]:
+        feed(client, {"type": "state_changed", "deviceId": "tasmota:geyser", "changes": {"energy_total:measurement": total}, "timestamp": t.isoformat()})
+    r = (await client.get("/energy/tasmota:geyser/daily", params={"days": 3})).json()["days"]
+    assert [d["date"] for d in r] == [(now.date() - timedelta(days=i)).isoformat() for i in (2, 1, 0)]
+    assert [d["kwh"] for d in r] == [0.0, 2.0, 0.5]
+    assert (await client.get("/energy/x/daily", params={"tz": "Mars/Base"})).status_code == 400

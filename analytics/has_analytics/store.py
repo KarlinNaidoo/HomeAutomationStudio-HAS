@@ -33,7 +33,16 @@ class Store(Protocol):
     async def write(self, rows: Sequence[StateRow]) -> None: ...
     async def history(self, device_id: str, capability: str, since: datetime, bucket_seconds: int | None) -> list[dict]: ...
     async def energy_kwh(self, device_id: str, capability: str, since: datetime) -> float | None: ...
+    async def energy_daily(self, device_id: str, capability: str, days: int, tz: str) -> list[dict]: ...
     async def close(self) -> None: ...
+
+
+def _day_keys(days: int, tz: str) -> list[str]:
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+
+    today = datetime.now(ZoneInfo(tz)).date()
+    return [(today - timedelta(days=i)).isoformat() for i in range(days - 1, -1, -1)]
 
 
 class MemoryStore:
@@ -61,6 +70,16 @@ class MemoryStore:
     async def energy_kwh(self, device_id: str, capability: str, since: datetime) -> float | None:
         pts = [r.value_num for r in self._series.get((device_id, capability), []) if r.time >= since and r.value_num is not None]
         return (max(pts) - min(pts)) if pts else None
+
+    async def energy_daily(self, device_id: str, capability: str, days: int, tz: str) -> list[dict]:
+        from zoneinfo import ZoneInfo
+
+        zone = ZoneInfo(tz)
+        per_day: dict[str, list[float]] = defaultdict(list)
+        for r in self._series.get((device_id, capability), []):
+            if r.value_num is not None:
+                per_day[r.time.astimezone(zone).date().isoformat()].append(r.value_num)
+        return [{"date": d, "kwh": round(max(per_day[d]) - min(per_day[d]), 4) if per_day.get(d) else 0.0} for d in _day_keys(days, tz)]
 
     async def close(self) -> None:
         return None
@@ -116,6 +135,18 @@ class TimescaleStore:
                 device_id, capability, since,
             )
             return float(v) if v is not None else None
+
+    async def energy_daily(self, device_id: str, capability: str, days: int, tz: str) -> list[dict]:
+        async with self._pool.acquire() as con:
+            recs = await con.fetch(
+                """SELECT to_char(time_bucket('1 day', time, $4) AT TIME ZONE $4, 'YYYY-MM-DD') AS d, max(value_num) - min(value_num) AS kwh
+                   FROM state_history
+                   WHERE device_id = $1 AND capability = $2 AND time >= now() - make_interval(days => $3)
+                   GROUP BY 1""",
+                device_id, capability, days + 1, tz,
+            )
+        by_day = {r["d"]: float(r["kwh"] or 0) for r in recs}
+        return [{"date": d, "kwh": round(by_day.get(d, 0.0), 4)} for d in _day_keys(days, tz)]
 
     async def close(self) -> None:
         await self._pool.close()

@@ -1,82 +1,67 @@
-import { useMemo, useState } from 'react'
-import { api } from './lib/api'
+import { useEffect, useState } from 'react'
 import type { HomeState } from './lib/homeState'
 import type { StateValue } from './lib/types'
 import { useHome, type LinkStatus } from './lib/useHome'
-import { DeviceCard } from './components/DeviceCard'
-import { AutomationsView } from './components/AutomationsView'
+import { Shell, type Page } from './components/Shell'
+import { DeviceDrawer } from './components/DeviceDrawer'
+import { HomePage } from './pages/HomePage'
+import { DevicesPage } from './pages/DevicesPage'
+import { EnergyPage } from './pages/EnergyPage'
+import { AutomationsPage } from './pages/AutomationsPage'
+import { ActivityPage } from './pages/ActivityPage'
+import { SettingsPage } from './pages/SettingsPage'
 
-type Tab = 'devices' | 'automations' | 'activity'
+const PAGES: Page[] = ['home', 'devices', 'energy', 'automations', 'activity', 'settings']
 
 export default function App() {
-  const { home, status } = useHome()
-  return <HomeView home={home} status={status} onCommand={sendCommand} />
+  const { home, status, command } = useHome()
+  return <HomeView home={home} status={status} onCommand={(d, c, v) => void command(d, c, v).catch(() => {})} />
 }
 
-function sendCommand(deviceId: string, capabilityId: string, value: StateValue) {
-  return api.sendCommand(deviceId, capabilityId, value).catch((e) => console.warn('command failed', e))
+function pageFromHash(): Page {
+  const h = window.location.hash.replace('#/', '') as Page
+  return PAGES.includes(h) ? h : 'home'
 }
 
-export function HomeView({
-  home,
-  status,
-  onCommand,
-}: {
-  home: HomeState
-  status: LinkStatus
-  onCommand: (deviceId: string, capabilityId: string, value: StateValue) => unknown
-}) {
-  const [tab, setTab] = useState<Tab>('devices')
-  const devices = useMemo(
-    () => Object.values(home.devices).sort((a, b) => a.descriptor.name.localeCompare(b.descriptor.name)),
-    [home.devices],
-  )
-  const offline = devices.filter((d) => !d.online).length
+export function HomeView({ home, status, onCommand }: { home: HomeState; status: LinkStatus; onCommand: (deviceId: string, capabilityId: string, value: StateValue) => void }) {
+  const [page, setPage] = useState<Page>(pageFromHash)
+  const [openId, setOpenId] = useState<string | null>(null)
+  const [theme, setTheme] = useState<'dark' | 'light'>(() => (localStorage.getItem('has-theme') as 'dark' | 'light') ?? 'dark')
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme
+    localStorage.setItem('has-theme', theme)
+  }, [theme])
+  useEffect(() => {
+    const onHash = () => setPage(pageFromHash())
+    window.addEventListener('hashchange', onHash)
+    return () => window.removeEventListener('hashchange', onHash)
+  }, [])
+
+  const navigate = (p: Page) => {
+    window.location.hash = `#/${p}`
+    setPage(p)
+  }
+  const newCount = Object.keys(home.devices).filter((id) => !home.config.devices[id]?.adopted).length
+  const open = openId ? home.devices[openId] : undefined
 
   return (
-    <div className="app">
-      <header className="topbar">
-        <h1>Home Automation Studio</h1>
-        <span className={`link ${status}`} role="status" aria-label="Connection">
-          {status === 'live' ? 'Live' : status === 'connecting' ? 'Connecting…' : 'Reconnecting…'}
-        </span>
-      </header>
-      <nav className="tabs" role="tablist">
-        {(['devices', 'automations', 'activity'] as Tab[]).map((t) => (
-          <button key={t} role="tab" aria-selected={tab === t} onClick={() => setTab(t)}>
-            {t[0].toUpperCase() + t.slice(1)}
-          </button>
-        ))}
-      </nav>
-      <main>
-        {tab === 'devices' && (
-          <>
-            <p className="muted summary">
-              {devices.length} devices{offline ? `, ${offline} offline` : ''}
-            </p>
-            {devices.length === 0 ? (
-              <p className="empty">No devices yet. Power on an ESPHome or Tasmota device pointed at this hub’s MQTT broker and it will appear here.</p>
-            ) : (
-              <div className="grid">
-                {devices.map((d) => (
-                  <DeviceCard key={d.descriptor.id} device={d} onCommand={onCommand} />
-                ))}
-              </div>
-            )}
-          </>
-        )}
-        {tab === 'automations' && <AutomationsView devices={devices} />}
-        {tab === 'activity' && (
-          <ul className="activity">
-            {home.activity.length === 0 ? <li className="muted">Nothing has happened yet.</li> : null}
-            {home.activity.map((a, i) => (
-              <li key={i} className={a.ok ? '' : 'bad'}>
-                <time>{new Date(a.at).toLocaleTimeString()}</time> {a.text}
-              </li>
-            ))}
-          </ul>
-        )}
-      </main>
-    </div>
+    <Shell
+      page={page}
+      onNavigate={navigate}
+      status={status}
+      homeName={home.config.settings.homeName}
+      theme={theme}
+      onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+      badge={{ home: newCount }}
+    >
+      {page === 'home' && <HomePage home={home} onOpen={setOpenId} onCommand={onCommand} />}
+      {page === 'devices' && <DevicesPage home={home} onOpen={setOpenId} />}
+      {page === 'energy' && <EnergyPage home={home} onOpen={setOpenId} />}
+      {page === 'automations' && <AutomationsPage home={home} />}
+      {page === 'activity' && <ActivityPage home={home} onOpen={setOpenId} />}
+      {page === 'settings' && <SettingsPage home={home} />}
+      {open && <DeviceDrawer home={home} device={open} onClose={() => setOpenId(null)} onCommand={onCommand} />}
+    </Shell>
   )
 }

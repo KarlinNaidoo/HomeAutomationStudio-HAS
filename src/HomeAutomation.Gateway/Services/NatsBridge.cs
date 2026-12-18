@@ -35,6 +35,7 @@ public sealed class NatsBridge(IEventBus bus, IOptions<GatewayOptions> options, 
                 DeviceRemovedEvent e => ("device_removed", e.DeviceId),
                 CommandIssuedEvent e => ("command", e.Command.DeviceId),
                 AutomationTriggeredEvent e => ("automation", e.TriggerDeviceId),
+                HomeConfigChangedEvent => ("home_config", "all"),
                 _ => ("other", "none"),
             };
             var subject = $"{o.SubjectPrefix}.events.{kind}.{SubjectToken(device)}";
