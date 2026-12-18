@@ -8,7 +8,7 @@
   --text: #eef1f7;
   --text-2: #a3abbd;
   --text-3: #6c7488;
-  --glass: rgba(255, 255, 255, 0.055);
+  --glass: rgba(255, 255, 255, 0.04);
   --glass-strong: rgba(22, 26, 38, 0.72);
   --glass-inset: rgba(255, 255, 255, 0.04);
   --glass-border: rgba(255, 255, 255, 0.10);
@@ -29,9 +29,10 @@
   --chart-surface: #121624;
   --grid: rgba(255, 255, 255, 0.07);
   --axis: rgba(255, 255, 255, 0.18);
-  --blob-1: #2f5bff;
-  --blob-2: #8a3dff;
-  --blob-3: #00b3a4;
+  --blob-1: #1f3fb3;
+  --blob-2: #5a2aa8;
+  --blob-3: #007a70;
+  --blob-opacity: 0.22;
   font-family: var(--font);
   background: var(--bg);
   color: var(--text);
@@ -40,7 +41,7 @@
 
 :root[data-theme='light'] {
   color-scheme: light;
-  --bg: #edf1f8;
+  --bg: #dfe4ee;
   --text: #141824;
   --text-2: #525b70;
   --text-3: #8a93a6;
@@ -59,6 +60,7 @@
   --blob-1: #8fb2ff;
   --blob-2: #d3b8ff;
   --blob-3: #8fe6d8;
+  --blob-opacity: 0.3;
 }
 
 * { box-sizing: border-box; }
@@ -86,10 +88,10 @@ h3 { font-size: 0.98rem; font-weight: 600; }
 
 /* ---------- Aurora background ---------- */
 .aurora { position: fixed; inset: 0; overflow: hidden; z-index: 0; pointer-events: none; }
-.blob { position: absolute; border-radius: 50%; filter: blur(90px); opacity: 0.45; animation: drift 28s ease-in-out infinite alternate; }
+.blob { position: absolute; border-radius: 50%; filter: blur(90px); opacity: var(--blob-opacity); animation: drift 28s ease-in-out infinite alternate; }
 .b1 { width: 46vw; height: 46vw; background: var(--blob-1); top: -14vw; left: -8vw; }
 .b2 { width: 40vw; height: 40vw; background: var(--blob-2); top: 30vh; right: -12vw; animation-delay: -9s; }
-.b3 { width: 34vw; height: 34vw; background: var(--blob-3); bottom: -16vw; left: 30vw; opacity: 0.3; animation-delay: -16s; }
+.b3 { width: 34vw; height: 34vw; background: var(--blob-3); bottom: -16vw; left: 30vw; opacity: calc(var(--blob-opacity) * 0.65); animation-delay: -16s; }
 @keyframes drift { to { transform: translate3d(4vw, 3vh, 0) scale(1.08); } }
 @media (prefers-reduced-motion: reduce) { .blob { animation: none; } }
 
