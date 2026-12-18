@@ -12,3 +12,5 @@ __pycache__/
 TestResults/
 data/
 .env
+ui/dist/
+src/HomeAutomation.Gateway/wwwroot/

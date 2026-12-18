@@ -1,0 +1,65 @@
+:root {
+  color-scheme: dark;
+  --bg: #0f1115;
+  --panel: #171a21;
+  --panel-2: #1f232c;
+  --text: #e8eaef;
+  --muted: #8b92a3;
+  --accent: #4f8cff;
+  --ok: #3ccf8e;
+  --bad: #ff6b6b;
+  --radius: 14px;
+  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+.app { max-width: 1200px; margin: 0 auto; padding: 16px; }
+.topbar { display: flex; align-items: center; justify-content: space-between; }
+.topbar h1 { font-size: 1.25rem; margin: 0; }
+.link { font-size: .8rem; padding: 4px 10px; border-radius: 999px; background: var(--panel-2); }
+.link.live { color: var(--ok); }
+.link.reconnecting, .link.connecting { color: #f5c451; }
+.tabs { display: flex; gap: 8px; margin: 16px 0; }
+.tabs button { background: var(--panel); color: var(--muted); border: 0; padding: 8px 14px; border-radius: 999px; cursor: pointer; font: inherit; }
+.tabs button[aria-selected='true'] { background: var(--accent); color: white; }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; }
+.card { background: var(--panel); border-radius: var(--radius); padding: 14px 16px; }
+.card.offline { opacity: .55; }
+.card header { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 8px; }
+.card h3 { margin: 0; font-size: 1rem; }
+.muted { color: var(--muted); font-size: .85rem; margin: 2px 0 0; }
+.summary { margin-bottom: 12px; }
+.empty { color: var(--muted); padding: 40px 0; text-align: center; }
+.dot { font-size: .75rem; display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
+.dot::before { content: ''; width: 8px; height: 8px; border-radius: 50%; background: var(--bad); }
+.dot.up::before { background: var(--ok); }
+.component { border-top: 1px solid var(--panel-2); padding: 8px 0 4px; display: grid; gap: 6px; }
+.row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.row > span { color: var(--muted); font-size: .85rem; min-width: 70px; }
+.row input[type='range'] { flex: 1; accent-color: var(--accent); }
+.row output { width: 44px; text-align: right; font-variant-numeric: tabular-nums; font-size: .85rem; }
+.reading { font-size: 1.15rem; font-variant-numeric: tabular-nums; }
+.reading small { color: var(--muted); font-size: .8rem; }
+.badge { font-size: .8rem; padding: 3px 10px; border-radius: 999px; background: var(--panel-2); color: var(--muted); }
+.badge.active { background: #f5c45133; color: #f5c451; }
+.switch { width: 46px; height: 26px; border-radius: 999px; border: 0; background: #3a4050; position: relative; cursor: pointer; transition: background .15s; }
+.switch .knob { position: absolute; top: 3px; left: 3px; width: 20px; height: 20px; border-radius: 50%; background: white; transition: transform .15s; }
+.switch.on { background: var(--accent); }
+.switch.on .knob { transform: translateX(20px); }
+.switch:disabled { cursor: not-allowed; opacity: .5; }
+select, input:not([type='range']):not([type='color']) { background: var(--panel-2); color: var(--text); border: 1px solid #2c313c; border-radius: 8px; padding: 6px 8px; font: inherit; flex: 1; min-width: 0; }
+input[type='color'] { width: 44px; height: 28px; border: 0; background: none; padding: 0; }
+button { font: inherit; }
+.primary { background: var(--accent); color: white; border: 0; border-radius: 8px; padding: 8px 14px; cursor: pointer; }
+.automations { display: grid; gap: 12px; grid-template-columns: minmax(280px, 420px) 1fr; align-items: start; }
+.automations form { display: grid; gap: 10px; }
+.rule-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 8px; }
+.rule-list button { background: transparent; color: var(--bad); border: 1px solid #ff6b6b55; border-radius: 8px; padding: 4px 10px; cursor: pointer; }
+.error { color: var(--bad); margin: 0; }
+.activity { list-style: none; padding: 0; display: grid; gap: 4px; }
+.activity li { background: var(--panel); padding: 8px 12px; border-radius: 8px; font-size: .9rem; }
+.activity li.bad { color: var(--bad); }
+.activity time { color: var(--muted); margin-right: 8px; font-variant-numeric: tabular-nums; }
+@media (max-width: 720px) { .automations { grid-template-columns: 1fr; } }
