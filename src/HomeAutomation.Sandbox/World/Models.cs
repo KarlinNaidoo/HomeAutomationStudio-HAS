@@ -77,8 +77,12 @@ public sealed class DeviceConfig
     /// <summary>esphome, tasmota or pi-agent.</summary>
     public required string Firmware { get; set; }
     public List<PartConfig> Parts { get; set; } = [];
-    /// <summary>Rating of the power supply in mA at 5 V (USB port = 500, phone charger = 2000...).</summary>
+    /// <summary>Rating of the power supply in mA at <see cref="SupplyVolts"/> (USB port = 500, 12 V 5 A PSU = 5000...).</summary>
     public int SupplyMa { get; set; } = 2000;
+    /// <summary>Output voltage of the supply: 5 (USB / 5 V PSU), 12, 24, 3.7 (18650 cell) or 230 (mains).</summary>
+    public double SupplyVolts { get; set; } = 5;
+    /// <summary>usb, psu, mains or battery.</summary>
+    public string SupplyKind { get; set; } = "usb";
     public bool Powered { get; set; } = true;
     /// <summary>False until Wi-Fi credentials are given over Improv (a fresh board out of the box).</summary>
     public bool Provisioned { get; set; } = true;

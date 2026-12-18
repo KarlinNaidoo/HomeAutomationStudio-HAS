@@ -1,4 +1,4 @@
-import type { Catalog, DesignCheck, DeviceConfig, NetworkConfig, PartConfig, RoomConfig } from './types'
+import type { Catalog, CircuitLive, CircuitPlan, DesignCheck, DeviceConfig, NetworkConfig, PartConfig, RoomConfig } from './types'
 
 async function call<T = void>(method: string, url: string, body?: unknown): Promise<T> {
   const res = await fetch(url, {
@@ -22,6 +22,8 @@ export interface DeviceDraft {
   firmware?: string
   parts?: PartConfig[]
   supplyMa?: number
+  supplyVolts?: number
+  supplyKind?: string
   provisioned?: boolean
   wifiSsid?: string
   wifiPassword?: string
@@ -30,6 +32,7 @@ export interface DeviceDraft {
 export const api = {
   catalog: () => call<Catalog>('GET', '/api/catalog'),
   check: (d: Partial<DeviceConfig>) => call<DesignCheck>('POST', '/api/design/check', d),
+  circuit: (id: string) => call<{ plan: CircuitPlan; live?: CircuitLive | null }>('GET', `/api/devices/${id}/circuit`),
   serial: (id: string) => call<string[]>('GET', `/api/devices/${id}/serial`),
   addDevice: (d: DeviceDraft) => call<DeviceConfig>('POST', '/api/devices', d),
   updateDevice: (id: string, d: DeviceDraft) => call('PATCH', `/api/devices/${id}`, d),

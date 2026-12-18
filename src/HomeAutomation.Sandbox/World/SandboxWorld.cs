@@ -19,6 +19,8 @@ public sealed class DeviceDraft
     public string? Firmware { get; set; }
     public List<PartConfig>? Parts { get; set; }
     public int? SupplyMa { get; set; }
+    public double? SupplyVolts { get; set; }
+    public string? SupplyKind { get; set; }
     public bool? Provisioned { get; set; }
     public string? WifiSsid { get; set; }
     public string? WifiPassword { get; set; }
@@ -266,6 +268,8 @@ public sealed class SandboxWorld : IHostedService, IAsyncDisposable
             Mac = DefaultWorld.NewMac(board.Id, _rng),
             Parts = parts,
             SupplyMa = draft.SupplyMa ?? (board.Family == "rpi" ? 2500 : 2000),
+            SupplyVolts = draft.SupplyVolts ?? (board.IsProduct ? 230 : 5),
+            SupplyKind = draft.SupplyKind ?? (board.IsProduct ? "mains" : "usb"),
             Provisioned = draft.Provisioned ?? true,
             WifiSsid = draft.Provisioned == false ? null : draft.WifiSsid ?? Config.Network.Ssid,
             WifiPassword = draft.Provisioned == false ? null : draft.WifiPassword ?? Config.Network.Password,
@@ -301,6 +305,8 @@ public sealed class SandboxWorld : IHostedService, IAsyncDisposable
         }
         if (draft.Parts is not null) { d.Parts = draft.Parts; rewire = true; }
         if (draft.SupplyMa is { } ma) d.SupplyMa = ma;
+        if (draft.SupplyVolts is { } sv) d.SupplyVolts = sv;
+        if (draft.SupplyKind is { } sk) d.SupplyKind = sk;
         if (draft.Firmware is { } fw && fw != d.Firmware) { d.Firmware = fw; rewire = true; }
         if (draft.WifiSsid is not null) { d.WifiSsid = draft.WifiSsid; rewire = true; }
         if (draft.WifiPassword is not null) { d.WifiPassword = draft.WifiPassword; rewire = true; }

@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useState } from 'react'
 import { api } from '../lib/api'
 import type { BoardSpec, Catalog, DesignCheck, DeviceConfig, DeviceView, PartConfig, PartSpec, PinInfo, WorldView } from '../lib/types'
-import { Issues, SUPPLIES } from './DeviceInspector'
+import { Issues } from './DeviceInspector'
+import { CircuitPanel, DESIGN_TABS, type DesignTab } from './CircuitPanel'
+import { SupplyPicker, type Supply } from './SupplyPicker'
 
 const CATEGORY: Record<string, string> = { sensor: 'Sensors', light: 'Lights', actuator: 'Relays & actuators', input: 'Inputs', internal: 'Built in' }
 const DRIVES = ['light', 'heater', 'pump', 'geyser', 'appliance']
@@ -50,7 +52,10 @@ export function DeviceBuilder({ catalog, world, device, roomId, onClose, onSaved
   const [name, setName] = useState(device?.config.name ?? '')
   const [room, setRoom] = useState(device?.config.roomId ?? roomId ?? world.rooms[0]?.config.id ?? '')
   const [firmware, setFirmware] = useState(device?.config.firmware ?? board.firmwares[0])
-  const [supplyMa, setSupplyMa] = useState(device?.config.supplyMa ?? 2000)
+  const [supply, setSupply] = useState<Supply>(device
+    ? { supplyKind: device.config.supplyKind ?? 'usb', supplyVolts: device.config.supplyVolts ?? 5, supplyMa: device.config.supplyMa }
+    : { supplyKind: 'usb', supplyVolts: 5, supplyMa: 2000 })
+  const [tab, setTab] = useState<'checks' | DesignTab | 'yaml'>('checks')
   const [parts, setParts] = useState<PartConfig[]>(device?.config.parts ?? [])
   const [fresh, setFresh] = useState(false)
   const [check, setCheck] = useState<DesignCheck | null>(null)
@@ -62,8 +67,8 @@ export function DeviceBuilder({ catalog, world, device, roomId, onClose, onSaved
 
   const draft: Partial<DeviceConfig> = useMemo(() => ({
     id: device?.id ?? 'draft', name: name || 'New device', roomId: room, mac: device?.config.mac ?? '000000000000', board: boardId, firmware,
-    parts: board.isProduct ? [] : parts, supplyMa, powered: true, provisioned: true,
-  }), [device, name, room, boardId, firmware, parts, supplyMa, board.isProduct])
+    parts: board.isProduct ? [] : parts, ...supply, powered: true, provisioned: true,
+  }), [device, name, room, boardId, firmware, parts, supply, board.isProduct])
 
   useEffect(() => {
     const t = setTimeout(() => api.check(draft).then(setCheck).catch(() => {}), 200)
@@ -90,10 +95,10 @@ export function DeviceBuilder({ catalog, world, device, roomId, onClose, onSaved
     setError(null)
     try {
       if (editing) {
-        await api.updateDevice(device!.id, { name, roomId: room, parts, supplyMa, firmware })
+        await api.updateDevice(device!.id, { name, roomId: room, parts, ...supply, firmware })
         onSaved(device!.id)
       } else {
-        const d = await api.addDevice({ name, roomId: room, board: boardId, firmware, parts: board.isProduct ? undefined : parts, supplyMa, provisioned: !fresh })
+        const d = await api.addDevice({ name, roomId: room, board: boardId, firmware, parts: board.isProduct ? undefined : parts, ...(board.isProduct ? {} : supply), provisioned: !fresh })
         onSaved(d.id)
       }
     } catch (e) {
@@ -114,14 +119,18 @@ export function DeviceBuilder({ catalog, world, device, roomId, onClose, onSaved
           <h2>{editing ? `Rewire ${device!.config.name}` : 'Build a device'}</h2>
           <button className="btn icon ghost" onClick={onClose} aria-label="Close">✕</button>
         </div>
-        <div className="builder">
+        <div className={`builder ${tab !== 'checks' && tab !== 'yaml' ? 'wide' : ''}`}>
           <section className="builder-boards">
             {groups.map((g) => (
               <div key={g}>
                 <h4>{g}</h4>
                 {catalog.boards.filter((b) => groupOf(b) === g).map((b) => (
                   <button key={b.id} className={`board-card ${b.id === boardId ? 'on' : ''}`} disabled={editing && b.isProduct !== board.isProduct}
-                    onClick={() => { setBoardId(b.id); if (b.family === 'rpi') setSupplyMa(2500) }}>
+                    onClick={() => {
+                      setBoardId(b.id)
+                      if (b.family === 'rpi') setSupply({ supplyKind: 'usb', supplyVolts: 5.1, supplyMa: b.id === 'rpi-4' ? 3000 : 2500 })
+                      else if (supply.supplyVolts === 5.1) setSupply({ supplyKind: 'usb', supplyVolts: 5, supplyMa: 2000 })
+                    }}>
                     <strong>{b.name}</strong>
                     <span className="muted small">{b.summary}</span>
                     <span className="tags">{b.hasBle && <span className="tag">BLE</span>}{b.radio && <span className="tag">Thread/Zigbee</span>}<span className="tag">{b.pins.length || 'fixed'} pins</span></span>
@@ -143,9 +152,7 @@ export function DeviceBuilder({ catalog, world, device, roomId, onClose, onSaved
                 </select>
               </label>
               {!board.isProduct && (
-                <label className="field"><span>Power supply</span>
-                  <select value={supplyMa} onChange={(e) => setSupplyMa(+e.target.value)}>{SUPPLIES.map(([ma, l]) => <option key={ma} value={ma}>{l}</option>)}</select>
-                </label>
+                <SupplyPicker options={catalog.supplies} value={supply} onChange={setSupply} />
               )}
             </div>
             {!editing && (
@@ -223,22 +230,30 @@ export function DeviceBuilder({ catalog, world, device, roomId, onClose, onSaved
           </section>
 
           <section className="builder-check">
-            <h3>Checks</h3>
-            {check ? <Issues issues={check.issues} /> : <p className="muted small">Checking…</p>}
-            {check && (
+            <div className="tabs small" role="tablist">
+              {([['checks', 'Checks'], ...DESIGN_TABS, ['yaml', firmware === 'esphome' ? 'YAML' : 'Config']] as [typeof tab, string][]).map(([t, l]) => (
+                <button key={t} role="tab" aria-selected={tab === t} className={`tab ${tab === t ? 'on' : ''}`} onClick={() => setTab(t)}>{l}</button>
+              ))}
+            </div>
+            {!check && <p className="muted small">Checking…</p>}
+            {check && tab === 'checks' && (
               <>
+                <Issues issues={check.issues} />
                 <div className="power">
                   <div className="power-bar"><span className="peak" style={{ width: `${Math.min(100, check.power.peakMa / check.power.supplyMa * 100)}%` }} /></div>
                   <p className="small">{check.power.summary}</p>
                 </div>
+                {!board.isProduct && <NeedList check={check} />}
                 <h4>The hub will see</h4>
                 <ul className="entity-list">
                   {check.entities.map((e) => <li key={e.objectId}><span className="tag">{e.kind}</span> {e.name}{e.unit ? ` (${e.unit})` : ''}</li>)}
                   {board.isProduct && <li className="muted small">Tasmota relays{board.id === 'sonoff-pow' ? ' and energy readings' : ''}</li>}
                 </ul>
-                <h4>{firmware === 'esphome' ? 'ESPHome YAML' : firmware === 'tasmota' ? 'Tasmota setup' : 'Agent config'}</h4>
-                <pre className="code small">{check.config}</pre>
               </>
+            )}
+            {check && tab === 'yaml' && <pre className="code small">{check.config}</pre>}
+            {check && tab !== 'checks' && tab !== 'yaml' && (
+              <CircuitPanel plan={check.circuit} config={{ board: boardId, parts: board.isProduct ? [] : parts, name, ...supply }} board={board} catalog={catalog} tab={tab} />
             )}
           </section>
         </div>
@@ -253,8 +268,26 @@ export function DeviceBuilder({ catalog, world, device, roomId, onClose, onSaved
   )
 }
 
+/** What the planner says you need to buy on top of the board and parts. */
+function NeedList({ check }: { check: DesignCheck }) {
+  const added = check.circuit.bom.filter((b) => b.added && b.qty > 0 && b.category !== 'wiring')
+  if (added.length === 0) return null
+  return (
+    <div className="need-list">
+      <h4>To run this you also need</h4>
+      <ul>
+        {added.map((b) => <li key={b.ref + b.name}><strong>{b.qty > 1 ? `${b.qty} × ` : ''}{b.name}</strong> <span className="muted">({b.spec})</span><span className="small block muted">{b.why}</span></li>)}
+      </ul>
+    </div>
+  )
+}
+
 const OPTION_LABEL: Record<string, string> = {
   leds: 'LEDs',
+  perMeter: 'LEDs per metre',
+  dataWireM: 'Data cable (m)',
+  feedWireM: 'PSU to strip (m)',
+  feeds: 'Power feeds (0 = auto)',
   holdSeconds: 'Hold (s)',
   water: 'On geyser pipe (1/0)',
   loadWatts: 'Load (W)',

@@ -6,6 +6,7 @@ import react from '@vitejs/plugin-react'
 const gateway = process.env.HAS_SANDBOX ?? 'http://localhost:8070'
 
 export default defineConfig({
+  build: { chunkSizeWarningLimit: 800 },
   plugins: [react()],
   server: {
     port: 5174,

@@ -339,6 +339,65 @@ select option { background: #121a2b; }
 .boot-orb { width: 64px; height: 64px; border-radius: 50%; background: conic-gradient(var(--accent), var(--accent-2), var(--accent)); animation: spin 1.4s linear infinite; mask: radial-gradient(circle, transparent 55%, #000 56%); }
 @keyframes spin { to { transform: rotate(1turn); } }
 
+
+/* ---------- electrical design: power plan, schematic, 3D, BOM ---------- */
+.bad-text { color: var(--bad); }
+.warn-text { color: var(--warn); }
+.builder.wide { grid-template-columns: 200px minmax(0, 1fr) minmax(0, 1.5fr); }
+.builder-check .tabs { flex-wrap: wrap; position: sticky; top: -14px; background: var(--glass-strong); z-index: 1; }
+.need-list { padding: 10px 12px; border-radius: 12px; border: 1px solid rgba(245, 180, 69, 0.35); background: rgba(245, 180, 69, 0.07); }
+.need-list h4 { margin: 0 0 6px; }
+.need-list ul { margin: 0; padding-left: 18px; display: grid; gap: 6px; }
+.block { display: block; }
+.power-plan { display: flex; flex-direction: column; gap: 10px; }
+.power-tree { display: flex; flex-direction: column; gap: 8px; }
+.rail { display: flex; gap: 8px; align-items: flex-start; }
+.rail.child { padding-left: 16px; }
+.rail-arrow { color: var(--rail); font-size: 16px; line-height: 1.2; }
+.rail-body { flex: 1; padding: 8px 10px; border-radius: 12px; background: rgba(255, 255, 255, 0.04); border: 1px solid var(--glass-border); border-left: 3px solid var(--rail); }
+.rail-body p { margin: 6px 0 0; }
+.rail-head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; margin-bottom: 6px; }
+.power-bar .peak.over { background: linear-gradient(90deg, rgba(255, 107, 107, 0.5), rgba(255, 107, 107, 0.85)); }
+.strip-card { padding: 10px 12px; border-radius: 12px; background: rgba(255, 255, 255, 0.04); border: 1px solid var(--glass-border); }
+.facts { display: grid; gap: 4px; margin: 0 0 8px; }
+.facts > div { display: grid; grid-template-columns: 130px 1fr; gap: 8px; }
+.facts dt { color: var(--text-2); }
+.facts dd { margin: 0; }
+.vchart { margin: 0; }
+.vchart .axis { fill: var(--text-2); font-size: 10.5px; font-family: var(--mono); }
+.legend { display: flex; gap: 14px; flex-wrap: wrap; margin-top: 4px; }
+.legend i, .schematic-legend i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 5px; vertical-align: -1px; }
+.schematic-wrap { overflow: auto; border-radius: 12px; background: #0b1019; border: 1px solid var(--glass-border); }
+.schematic { display: block; font-family: var(--mono); }
+.schematic-legend { display: flex; gap: 14px; flex-wrap: wrap; padding: 8px 10px; border-top: 1px solid var(--glass-border); position: sticky; left: 0; }
+.sch-ref { fill: var(--accent); font-size: 12px; font-weight: 700; }
+.sch-title { fill: var(--text); font-size: 12px; font-family: Inter, system-ui, sans-serif; font-weight: 600; }
+.sch-sub { fill: var(--text-2); font-size: 10.5px; font-family: Inter, system-ui, sans-serif; }
+.sch-pin { fill: var(--text-2); font-size: 10.5px; }
+.sch-flag { font-size: 10.5px; font-weight: 700; }
+.sch-note { fill: #cfd7e6; font-size: 10px; }
+.sch-block, .sch-wire { transition: opacity 0.15s; }
+.sch-block.dim, .sch-wire.dim { opacity: 0.25; }
+.build3d { display: flex; flex-direction: column; gap: 6px; }
+.build3d-stage { position: relative; height: 460px; border-radius: 12px; overflow: hidden; background: radial-gradient(ellipse at 50% 30%, #1a2338, #070b13); border: 1px solid var(--glass-border); }
+.design-full .build3d-stage { height: calc(100vh - 230px); }
+.build3d-stage canvas { display: block; }
+.build3d-labels { position: absolute; inset: 0; pointer-events: none; }
+.build3d-label { padding: 3px 7px; border-radius: 8px; background: rgba(8, 12, 22, 0.72); border: 1px solid var(--glass-border); font-size: 10.5px; color: var(--text); white-space: nowrap; transform: translateY(-50%); }
+.build3d-label strong { color: var(--accent); margin-right: 5px; font-family: var(--mono); }
+.build3d-label span { color: var(--text-2); }
+.build3d-label.warn strong { color: var(--warn); }
+.build3d-label.small { font-size: 9.5px; padding: 2px 5px; }
+.build3d-bar { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; }
+.build3d-bar .row { display: flex; gap: 6px; align-items: center; }
+.bom table { width: 100%; }
+.bom tr.added td:first-child { box-shadow: inset 3px 0 0 var(--warn); }
+.bom .btn { margin-top: 8px; }
+.design { display: flex; flex-direction: column; gap: 8px; }
+.design > .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.design-full { width: min(1500px, 100%); height: calc(100vh - 40px); }
+.design-full-body { flex: 1; min-height: 0; overflow: auto; padding: 14px 18px; }
+
 @media (max-width: 1400px) {
   .layout { grid-template-columns: 250px minmax(0, 1fr) 380px; }
   .builder { grid-template-columns: 220px minmax(0, 1fr) 320px; }

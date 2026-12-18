@@ -47,6 +47,8 @@ public sealed class VirtualDevice : IAsyncDisposable
     public int Boots { get; private set; }
     public int Brownouts { get; private set; }
     public double CurrentMa { get; private set; }
+    /// <summary>Live rail loads and LED-strip end voltages (ESP/Pi builds only).</summary>
+    public CircuitLive? Circuit { get; private set; }
     public HubView? Hub { get; set; }
     public Dictionary<string, bool> Contacts { get; } = new();
     /// <summary>Last value each entity reported (for the sandbox UI).</summary>
@@ -361,6 +363,8 @@ public sealed class VirtualDevice : IAsyncDisposable
         }
         else if (Firmware is EsphomeNode node)
         {
+            var stripLevels = new Dictionary<string, double>();
+            var relays = new Dictionary<string, bool>();
             foreach (var p in Config.Parts)
             {
                 var spec = Catalog.Part(p.Part);
@@ -370,22 +374,25 @@ public sealed class VirtualDevice : IAsyncDisposable
                     var colour = (l.Color.R + l.Color.G + l.Color.B) / (3 * 255.0);
                     var level = l.Brightness / 255.0 * (l.Effect is "None" or "" ? colour : 0.4);
                     ma += leds * 60 * level;
+                    stripLevels[p.Id] = level;
                     room.ArtificialLux += 2.5 * leds * level;
                 }
                 else if (spec?.Interface == PartInterface.Relay && node.Switch(p.Id) == true)
                 {
+                    relays[p.Id] = true;
                     ma += spec.ActiveMa;
                     ApplyLoad(env, room, p, null);
                 }
             }
             if (Geyser(env) is { } g)
                 g.RelayOn = Config.Parts.Any(p => p.Drives == "geyser" && node.Switch(p.Id) == true);
+            Circuit = World.Circuit.Live(Config, stripLevels, relays);
         }
         CurrentMa = ma;
-        if (ma > Config.SupplyMa && Stage != Stage.Booting && _brownoutReason is null && Config.Firmware != "tasmota")
+        if (Stage != Stage.Booting && _brownoutReason is null && Config.Firmware != "tasmota" && Circuit?.Overload is { } overload)
         {
             Brownouts++;
-            _brownoutReason = $"Drew {ma / 1000:0.00} A from a {Config.SupplyMa / 1000.0:0.0} A supply";
+            _brownoutReason = $"Supply overloaded: {overload}";
         }
     }
 

@@ -27,10 +27,21 @@ public static class DefaultWorld
             ],
         };
 
-        w.Devices.Add(Esp("Lounge LED Strip", "lounge", "esp32-s3", rng, 5000,
-            Part("strip", "ws2812b", "LED Strip", ("data", "GPIO16"), opts: ("leds", 60)),
+        // 2.5 m of 5 V pixels on a 5 V 10 A PSU: the planner adds power injection, fuses and a level shifter.
+        var lounge = Esp("Lounge LED Strip", "lounge", "esp32-s3", rng, 10000,
+            Part("strip", "ws2812b", "LED Strip", [("data", "GPIO16")], [("leds", 150), ("dataWireM", 0.5), ("feedWireM", 1.5)]),
             Part("button", "button", "Button", ("in", "GPIO15")),
-            Part("wifi_signal", "wifi-signal", "WiFi Signal")));
+            Part("wifi_signal", "wifi-signal", "WiFi Signal"));
+        lounge.SupplyKind = "psu";
+        w.Devices.Add(lounge);
+
+        // 5 m of 12 V WS2815 on a 12 V PSU: the ESP needs a buck converter down to 5 V.
+        var kitchen = Esp("Kitchen Cabinet Strip", "kitchen", "esp32-c6", rng, 8500,
+            Part("strip", "ws2815", "Cabinet Strip", [("data", "GPIO18")], [("leds", 300), ("dataWireM", 3), ("feedWireM", 2)]),
+            Part("wifi_signal", "wifi-signal", "WiFi Signal"));
+        kitchen.SupplyKind = "psu";
+        kitchen.SupplyVolts = 12;
+        w.Devices.Add(kitchen);
 
         w.Devices.Add(Esp("Lounge Climate", "lounge", "esp32-c6", rng, 1000,
             Part("climate", "sht40", "Lounge", ("sda", "GPIO6"), ("scl", "GPIO7")),
@@ -84,7 +95,7 @@ public static class DefaultWorld
     public static PartConfig Part(string id, string part, string name, (string Role, string Pin) pin, (string Key, double Value) opts)
         => Part(id, part, name, [pin], [opts]);
 
-    private static PartConfig Part(string id, string part, string name, (string Role, string Pin)[] pins, (string Key, double Value)[] opts) => new()
+    public static PartConfig Part(string id, string part, string name, (string Role, string Pin)[] pins, (string Key, double Value)[] opts) => new()
     {
         Id = id,
         Part = part,
@@ -117,6 +128,8 @@ public static class DefaultWorld
         Mac = NewMac(board, rng),
         Parts = ProductParts(board),
         SupplyMa = 1000,
+        SupplyVolts = 230,
+        SupplyKind = "mains",
         WifiSsid = Ssid,
         WifiPassword = Password,
     };

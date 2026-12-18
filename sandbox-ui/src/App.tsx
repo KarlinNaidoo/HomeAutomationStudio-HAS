@@ -5,7 +5,7 @@ import { useWorld } from './lib/useWorld'
 import { TopBar } from './components/TopBar'
 import { NetworkPanel } from './components/NetworkPanel'
 import { HouseMap } from './components/HouseMap'
-import { DeviceInspector } from './components/DeviceInspector'
+import { DeviceInspector, Design } from './components/DeviceInspector'
 import { RoomInspector } from './components/RoomInspector'
 import { TrafficPanel } from './components/TrafficPanel'
 import { DeviceBuilder } from './components/DeviceBuilder'
@@ -19,6 +19,7 @@ export default function App() {
   const [selection, setSelection] = useState<Selection>(null)
   const [builder, setBuilder] = useState<{ device?: DeviceView; roomId?: string } | null>(null)
   const [toast, setToast] = useState<string | null>(null)
+  const [expanded, setExpanded] = useState<string | null>(null)
 
   useEffect(() => {
     api.catalog().then(setCatalog).catch((e) => setToast(String(e)))
@@ -69,6 +70,8 @@ export default function App() {
               key={device.id}
               device={device}
               world={world}
+              catalog={catalog}
+              onExpand={() => setExpanded(device.id)}
               serial={live.serial[device.id] ?? []}
               version={live.version}
               run={run}
@@ -94,6 +97,19 @@ export default function App() {
           onClose={() => setBuilder(null)}
           onSaved={(id) => { setBuilder(null); setSelection({ kind: 'device', id }) }}
         />
+      )}
+      {expanded && catalog && world.devices.find((x) => x.id === expanded) && (
+        <div className="modal-backdrop" onClick={() => setExpanded(null)}>
+          <div className="modal glass design-full" role="dialog" aria-label="Design" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-head">
+              <h2>{world.devices.find((x) => x.id === expanded)!.config.name} · design</h2>
+              <button className="btn icon ghost" onClick={() => setExpanded(null)} aria-label="Close">✕</button>
+            </div>
+            <div className="design-full-body">
+              <Design d={world.devices.find((x) => x.id === expanded)!} catalog={catalog} initial="schematic" />
+            </div>
+          </div>
+        </div>
       )}
       {toast && <div className="toast glass" role="alert">{toast}</div>}
     </div>

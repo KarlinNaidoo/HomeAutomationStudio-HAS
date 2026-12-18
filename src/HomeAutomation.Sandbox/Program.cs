@@ -40,17 +40,21 @@ api.MapGet("/live", () => Results.Ok(new { status = "alive" }));
 
 api.MapGet("/world", (SandboxWorld w, HubProbe p) => Results.Json(Snapshot.World(w, p), json));
 
-api.MapGet("/catalog", () => Results.Json(new { boards = Catalog.Boards, parts = Catalog.Parts }, json));
+api.MapGet("/catalog", () => Results.Json(new { boards = Catalog.Boards, parts = Catalog.Parts, supplies = Circuit.Supplies }, json));
 
 api.MapPost("/design/check", (DeviceConfig d, SandboxWorld w) => Results.Json(new
 {
     issues = DeviceDesign.Validate(d),
     power = DeviceDesign.Power(d),
+    circuit = Circuit.Plan(d),
     entities = DeviceDesign.Entities(d).Select(e => new { e.ObjectId, e.Name, kind = e.Entity.Kind.ToString(), e.Entity.Unit, e.Entity.DeviceClass }),
     config = DeviceDesign.FirmwareConfig(d, w.Config.Network),
 }, json));
 
 api.MapGet("/devices/{id}", (string id, SandboxWorld w) => w.Device(id) is { } d ? Results.Json(Snapshot.Device(d, w), json) : Results.NotFound());
+
+api.MapGet("/devices/{id}/circuit", (string id, SandboxWorld w)
+    => w.Device(id) is { } d ? Results.Json(new { plan = Circuit.Plan(d.Config), live = d.Circuit }, json) : Results.NotFound());
 
 api.MapGet("/devices/{id}/serial", (string id, SandboxWorld w) => w.Device(id) is { } d ? Results.Json(d.SerialTail(1500), json) : Results.NotFound());
 

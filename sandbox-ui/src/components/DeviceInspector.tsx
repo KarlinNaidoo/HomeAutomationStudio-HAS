@@ -1,15 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../lib/api'
-import type { DeviceView, WorldView } from '../lib/types'
+import type { Catalog, CircuitPlan, DeviceView, WorldView } from '../lib/types'
+import { CircuitPanel, DESIGN_TABS, type DesignTab } from './CircuitPanel'
+import { SupplyPicker } from './SupplyPicker'
 import { STAGE_LABEL, ago, fmtValue, signalBars, stageTone } from '../lib/format'
 import { Pipeline } from './Pipeline'
 import { SerialMonitor } from './SerialMonitor'
 import { LineChart, pushHistory } from './LineChart'
 
-type Tab = 'live' | 'serial' | 'wiring' | 'firmware'
+type Tab = 'live' | 'serial' | 'wiring' | 'design' | 'firmware'
 
-export function DeviceInspector({ device: d, world, serial, version, run, onEdit, onClose }: {
+export function DeviceInspector({ device: d, world, catalog, serial, version, run, onEdit, onClose, onExpand }: {
   device: DeviceView
+  catalog: Catalog | null
+  onExpand?: () => void
   world: WorldView
   serial: string[]
   version: number
@@ -76,16 +80,17 @@ export function DeviceInspector({ device: d, world, serial, version, run, onEdit
       <Pipeline device={d} hubReachable={world.hub.hubReachable} />
 
       <div className="tabs" role="tablist">
-        {(['live', 'serial', 'wiring', 'firmware'] as Tab[]).map((t) => (
+        {(['live', 'serial', 'wiring', 'design', 'firmware'] as Tab[]).filter((t) => t !== 'design' || !d.config.board.startsWith('sonoff')).map((t) => (
           <button key={t} role="tab" aria-selected={tab === t} className={`tab ${tab === t ? 'on' : ''}`} onClick={() => setTab(t)}>
-            {t === 'live' ? 'Live data' : t === 'serial' ? 'Serial monitor' : t === 'wiring' ? 'Wiring & power' : 'Firmware config'}
+            {t === 'live' ? 'Live data' : t === 'serial' ? 'Serial' : t === 'wiring' ? 'Wiring & power' : t === 'design' ? 'Schematic & 3D' : 'Firmware'}
           </button>
         ))}
       </div>
 
       {tab === 'live' && <LiveData d={d} />}
       {tab === 'serial' && <SerialMonitor deviceId={d.id} live={serial} version={version} />}
-      {tab === 'wiring' && <Wiring d={d} world={world} run={run} />}
+      {tab === 'wiring' && <Wiring d={d} world={world} catalog={catalog} run={run} />}
+      {tab === 'design' && catalog && <Design d={d} catalog={catalog} onExpand={onExpand} />}
       {tab === 'firmware' && <Firmware d={d} />}
     </div>
   )
@@ -173,7 +178,30 @@ function LiveData({ d }: { d: DeviceView }) {
   )
 }
 
-function Wiring({ d, world, run }: { d: DeviceView; world: WorldView; run: (p: Promise<unknown>) => void }) {
+/** The device's power plan, schematic, 3D build and parts list, refreshed when it is rewired. */
+export function Design({ d, catalog, onExpand, initial = 'power' }: { d: DeviceView; catalog: Catalog; onExpand?: () => void; initial?: DesignTab }) {
+  const [tab, setTab] = useState<DesignTab>(initial)
+  const [plan, setPlan] = useState<CircuitPlan | null>(null)
+  const key = JSON.stringify([d.config.parts, d.config.board, d.config.supplyKind, d.config.supplyVolts, d.config.supplyMa])
+  useEffect(() => {
+    api.circuit(d.id).then((r) => setPlan(r.plan)).catch(() => setPlan(null))
+  }, [d.id, key])
+  const board = catalog.boards.find((b) => b.id === d.config.board)
+  if (!plan || !board) return <p className="muted small pad">Loading the design…</p>
+  return (
+    <div className="design">
+      <div className="row">
+        <div className="tabs small" role="tablist">
+          {DESIGN_TABS.map(([t, l]) => <button key={t} role="tab" aria-selected={tab === t} className={`tab ${tab === t ? 'on' : ''}`} onClick={() => setTab(t)}>{l}</button>)}
+        </div>
+        {onExpand && <button className="btn small ghost" onClick={onExpand}>⤢ Full screen</button>}
+      </div>
+      <CircuitPanel plan={plan} config={d.config} board={board} catalog={catalog} device={d} tab={tab} />
+    </div>
+  )
+}
+
+function Wiring({ d, world, catalog, run }: { d: DeviceView; world: WorldView; catalog: Catalog | null; run: (p: Promise<unknown>) => void }) {
   const [ssid, setSsid] = useState(d.config.wifiSsid ?? '')
   const [password, setPassword] = useState(d.config.wifiPassword ?? '')
   const pct = Math.min(100, (d.power.peakMa / d.power.supplyMa) * 100)
@@ -198,12 +226,9 @@ function Wiring({ d, world, run }: { d: DeviceView; world: WorldView; run: (p: P
           <span className="now" style={{ width: `${now}%` }} />
         </div>
         <p className="small">{d.power.summary} Drawing {(d.currentMa / 1000).toFixed(2)} A now.</p>
-        <label className="field inline">
-          <span>Power supply</span>
-          <select value={d.config.supplyMa} onChange={(e) => run(api.updateDevice(d.id, { supplyMa: +e.target.value }))}>
-            {SUPPLIES.map(([ma, label]) => <option key={ma} value={ma}>{label}</option>)}
-          </select>
-        </label>
+        {catalog && !d.config.board.startsWith('sonoff') && (
+          <SupplyPicker options={catalog.supplies} value={d.config} onChange={(s) => run(api.updateDevice(d.id, s))} />
+        )}
       </div>
       <div className="creds">
         <strong className="small">Wi-Fi stored on the device</strong>
@@ -217,16 +242,6 @@ function Wiring({ d, world, run }: { d: DeviceView; world: WorldView; run: (p: P
     </div>
   )
 }
-
-export const SUPPLIES: [number, string][] = [
-  [500, 'Laptop USB port (0.5 A)'],
-  [1000, 'USB charger 5 V 1 A'],
-  [2000, 'USB charger 5 V 2 A'],
-  [2500, 'Pi supply 5 V 2.5 A'],
-  [3000, 'USB-C 5 V 3 A'],
-  [5000, 'Mean Well 5 V 5 A'],
-  [10000, 'Mean Well 5 V 10 A'],
-]
 
 export function Issues({ issues }: { issues: { level: string; message: string }[] }) {
   if (issues.length === 0) return <p className="hint ok small">✓ Wiring checks passed.</p>

@@ -66,7 +66,7 @@ public class DeviceDesignTests
         d.Parts[0].Options["leds"] = 60;
         var power = DeviceDesign.Power(d);
         Assert.True(power.PeakMa > 3600);
-        Assert.Contains(DeviceDesign.Validate(d), i => i.Level == "warning" && i.Message.Contains("brownout"));
+        Assert.Contains(DeviceDesign.Validate(d), i => i.Level == "warning" && i.Message.Contains("at full white"));
         Assert.Contains(DeviceDesign.Validate(d), i => i.Message.Contains("level shifter"));
     }
 

@@ -16,7 +16,7 @@ export function pipelineSteps(d: DeviceView, hubReachable: boolean): Step[] {
   const at = (i: number): StepState => (d.stage === 'Off' ? 'pending' : idx > i ? 'done' : idx === i ? (failed ? 'failed' : 'active') : 'pending')
   const fw = d.config.firmware
   const steps: Step[] = [
-    { key: 'power', label: 'Power', state: d.stage === 'Off' ? 'failed' : 'done', detail: d.stage === 'Off' ? 'Unplugged' : `${(d.currentMa / 1000).toFixed(2)} A from ${(d.config.supplyMa / 1000).toFixed(1)} A supply` },
+    { key: 'power', label: 'Power', state: d.stage === 'Off' ? 'failed' : 'done', detail: d.stage === 'Off' ? 'Unplugged' : d.circuit?.overload ? `Overloaded: ${d.circuit.overload}` : `${(d.currentMa / 1000).toFixed(2)} A from a ${d.config.supplyVolts ?? 5} V ${(d.config.supplyMa / 1000).toFixed(1)} A ${d.config.supplyKind === 'psu' ? 'PSU' : d.config.supplyKind ?? 'supply'}` },
     { key: 'boot', label: 'Boot', state: at(1), detail: d.boots > 0 ? `Boot #${d.boots}${d.brownouts ? `, ${d.brownouts} brownout${d.brownouts > 1 ? 's' : ''}` : ''}` : undefined },
     {
       key: 'onboard', label: fw === 'esphome' ? 'Improv onboarding' : fw === 'tasmota' ? 'Wi-Fi setup' : 'Imager setup',

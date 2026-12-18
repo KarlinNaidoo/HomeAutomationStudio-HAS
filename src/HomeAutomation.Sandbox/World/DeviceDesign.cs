@@ -56,6 +56,15 @@ public static class DeviceDesign
                 peak += spec.ActiveMa;
             }
         }
+        var plan = Circuit.Plan(d);
+        var src = plan.Rails.FirstOrDefault(r => r.Id == "src");
+        if (src is not null && board?.IsProduct != true)
+        {
+            var srcMa = src.PeakA * 1000;
+            return new PowerBudget((int)idle, (int)peak, d.SupplyMa, srcMa > d.SupplyMa
+                ? $"Peak {src.PeakA:0.00} A from the {plan.Supply} is more than it can give: expect brownout resets at full brightness."
+                : $"Peak {src.PeakA:0.00} A of {d.SupplyMa / 1000.0:0.0} A from the {plan.Supply}.");
+        }
         var summary = peak > d.SupplyMa
             ? $"Peak {peak / 1000:0.00} A is more than the {d.SupplyMa / 1000.0:0.0} A supply: expect brownout resets at full brightness."
             : $"Peak {peak / 1000:0.00} A of {d.SupplyMa / 1000.0:0.0} A available.";
@@ -152,9 +161,7 @@ public static class DeviceDesign
                 issues.Add(new("error", $"{pin} is wired to {string.Join(" and ", users.Select(u => $"{u.Part.Name} ({u.Role})").Distinct())}.", users[0].Part.Id));
         }
 
-        var power = Power(d);
-        if (power.PeakMa > d.SupplyMa)
-            issues.Add(new("warning", power.Summary));
+        issues.AddRange(Circuit.Plan(d).Issues);
         if (d.Firmware == "esphome" && !d.Parts.Any(p => Catalog.Part(p.Part)?.Entities.Count > 0))
             issues.Add(new("info", "This device has no entities yet; the hub will see nothing to control."));
         return issues;

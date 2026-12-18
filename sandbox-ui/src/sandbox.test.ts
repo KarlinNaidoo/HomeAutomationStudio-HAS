@@ -2,13 +2,16 @@ import { applyFeed, type Packet } from './lib/useWorld'
 import { pipelineSteps } from './components/Pipeline'
 import { lineLevel } from './components/SerialMonitor'
 import { autoPins } from './components/DeviceBuilder'
-import type { BoardSpec, Catalog, DeviceView, PartSpec } from './lib/types'
+import type { BoardSpec, Catalog, DeviceView, PartSpec, Schematic, StripPlan } from './lib/types'
+import { ledTint, stripProfile, stripState } from './lib/circuit'
+import { layoutSchematic } from './components/Schematic'
+import { supplyId } from './components/SupplyPicker'
 
 const device = (over: Partial<DeviceView> = {}): DeviceView => ({
   id: 'd1', boardName: 'ESP32-C6', nodeName: 'n', hostname: 'n', hubId: 'mqtt:aa', stage: 'Online', reached: [], rssi: -60,
   boots: 1, brownouts: 0, currentMa: 80, mqttConnected: true, readings: {}, contacts: {}, ip: '192.168.1.100',
   power: { idleMa: 80, peakMa: 200, supplyMa: 1000, summary: '' }, issues: [],
-  config: { id: 'd1', name: 'N', roomId: 'r', mac: 'AABBCCDDEEFF', board: 'esp32-c6', firmware: 'esphome', parts: [], supplyMa: 1000, powered: true, provisioned: true, wifiSsid: 'HomeNet' },
+  config: { id: 'd1', name: 'N', roomId: 'r', mac: 'AABBCCDDEEFF', board: 'esp32-c6', firmware: 'esphome', parts: [], supplyMa: 1000, supplyVolts: 5, supplyKind: 'usb', powered: true, provisioned: true, wifiSsid: 'HomeNet' },
   ...over,
 })
 
@@ -72,7 +75,7 @@ describe('auto wiring', () => {
     id: 'x', name: 'X', category: 'sensor', summary: '', interface: 'Gpio', pinRoles: ['data'], outputRoles: [], supply: '3.3V', activeMa: 0,
     minIntervalSeconds: 0, warmupSeconds: 0, readFailureRate: 0, entities: [], defaultOptions: {}, notes: [], ...p,
   })
-  const catalog: Catalog = { boards: [board], parts: [] }
+  const catalog: Catalog = { boards: [board], parts: [], supplies: [] }
 
   it('avoids strapping pins and uses ADC1 for analog parts', () => {
     expect(autoPins(board, part({}), [], catalog)).toEqual({ data: 'GPIO4' })
@@ -84,5 +87,60 @@ describe('auto wiring', () => {
     const relay = part({ interface: 'Relay', pinRoles: ['in'], outputRoles: ['in'] })
     const used = [{ id: 'a', part: 'x', name: 'a', pins: { data: 'GPIO4' }, options: {} }, { id: 'b', part: 'x', name: 'b', pins: { data: 'GPIO5' }, options: {} }]
     expect(autoPins(board, relay, used, catalog)).toEqual({})
+  })
+})
+
+describe('circuit helpers', () => {
+  const strip: StripPlan = {
+    partId: 'strip', name: 'Strip', chip: 'WS2812B', volts: 5, leds: 300, lengthM: 5, peakA: 18, dropUnfedV: 2.7, feeds: 1, recommendedFeeds: 3,
+    endVolts: 2.2, minVolts: 4.5, feedAtM: [0], feedWire: '14 AWG', feedWireDropV: 0.1, fuse: '25 A', psus: 1, data: '', dataFix: '',
+  }
+
+  it('drops voltage along a strip fed from one end, less with more feeds', () => {
+    const one = stripProfile(strip, 1)
+    expect(one[0].v).toBeCloseTo(4.9, 2)
+    expect(one[one.length - 1].v).toBeCloseTo(4.9 - 2.7, 1)
+    const three = stripProfile({ ...strip, feeds: 3, feedAtM: [0, 1.67, 3.33] }, 1)
+    expect(Math.min(...three.map((p) => p.v))).toBeGreaterThan(4.5)
+    expect(stripProfile(strip, 0).every((p) => p.v === 5)).toBe(true)
+  })
+
+  it('fades blue first, then green, as a pixel starves', () => {
+    expect(ledTint(5, 5)).toEqual([1, 1, 1])
+    const [r, g, b] = ledTint(3.9, 5)
+    expect(r).toBe(1)
+    expect(g).toBeGreaterThan(b)
+    expect(b).toBe(0)
+  })
+
+  it('reads the live light state the device reports', () => {
+    const d = device({ readings: { strip: { on: true, brightness: 255, color: '#ff0000', effect: 'None' } } })
+    expect(stripState(d, 'strip').level).toBeCloseTo(1 / 3, 2)
+    expect(stripState(d, 'other').on).toBe(false)
+  })
+
+  it('lays out the schematic with power on the left and parts on the right', () => {
+    const model: Schematic = {
+      rails: [{ id: 'src', label: '12 V in', volts: 12, color: '' }],
+      blocks: [
+        { ref: 'PSU1', title: 'PSU', subtitle: '', kind: 'supply', column: 0, pins: [{ name: '+', net: 'src', kind: 'out' }] },
+        { ref: 'U2', title: 'Buck', subtitle: '', kind: 'regulator', column: 0, pins: [] },
+        { ref: 'U1', title: 'ESP32', subtitle: '', kind: 'mcu', column: 1, pins: [{ name: 'GPIO4', net: 'GPIO4', kind: 'signal' }] },
+        { ref: 'T', title: 'DHT22', subtitle: '', kind: 'part', column: 3, pins: [{ name: 'DATA', net: 'GPIO4', kind: 'signal' }] },
+      ],
+      links: [{ fromRef: 'U1', fromPin: 'GPIO4', toRef: 'T', toPin: 'DATA', net: 'GPIO4', kind: 'in', inline: [] }],
+    }
+    const l = layoutSchematic(model)
+    const x = (ref: string) => l.placed.find((p) => p.block.ref === ref)!
+    expect(x('PSU1').x).toBeLessThan(x('U1').x)
+    expect(x('U1').x).toBeLessThan(x('T').x)
+    expect(x('U2').y).toBeGreaterThan(x('PSU1').y)
+    expect(l.links).toHaveLength(1)
+  })
+
+  it('matches a device supply to a catalog option', () => {
+    const options = [{ id: 'psu12-8', kind: 'psu', volts: 12, ma: 8500, label: '' }]
+    expect(supplyId(options, { supplyKind: 'psu', supplyVolts: 12, supplyMa: 8500 })).toBe('psu12-8')
+    expect(supplyId(options, { supplyKind: 'psu', supplyVolts: 12, supplyMa: 1000 })).toBe('custom')
   })
 })

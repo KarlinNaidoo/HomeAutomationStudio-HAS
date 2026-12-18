@@ -77,6 +77,7 @@ public static class Snapshot
         contacts = d.Contacts,
         hub = d.Hub,
         power = DeviceDesign.Power(d.Config),
+        circuit = d.Circuit,
         issues = DeviceDesign.Validate(d.Config),
     };
 }

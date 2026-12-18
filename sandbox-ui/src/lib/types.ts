@@ -20,6 +20,8 @@ export interface DeviceConfig {
   firmware: string
   parts: PartConfig[]
   supplyMa: number
+  supplyVolts: number
+  supplyKind: string
   powered: boolean
   provisioned: boolean
   wifiSsid?: string | null
@@ -61,6 +63,7 @@ export interface DeviceView {
   contacts: Record<string, boolean>
   hub?: HubView | null
   power: PowerBudget
+  circuit?: CircuitLive | null
   issues: DesignIssue[]
 }
 
@@ -167,11 +170,78 @@ export interface PartSpec {
   notes: string[]
 }
 
-export interface Catalog { boards: BoardSpec[]; parts: PartSpec[] }
+export interface SupplyOption { id: string; kind: string; volts: number; ma: number; label: string }
+
+export interface Catalog { boards: BoardSpec[]; parts: PartSpec[]; supplies: SupplyOption[] }
+
+export interface Rail {
+  id: string
+  label: string
+  volts: number
+  source: string
+  sourceRef: string
+  capacityA: number
+  peakA: number
+  idleA: number
+  loads: string[]
+  fedFrom?: string | null
+}
+
+export interface BomItem { ref: string; category: string; name: string; spec: string; qty: number; why: string; added: boolean }
+
+export interface StripPlan {
+  partId: string
+  name: string
+  chip: string
+  volts: number
+  leds: number
+  lengthM: number
+  peakA: number
+  dropUnfedV: number
+  feeds: number
+  recommendedFeeds: number
+  endVolts: number
+  minVolts: number
+  feedAtM: number[]
+  feedWire: string
+  feedWireDropV: number
+  fuse: string
+  psus: number
+  brightnessCapPct?: number | null
+  data: string
+  dataFix: string
+}
+
+export interface SchematicPin { name: string; net: string; kind: 'power' | 'gnd' | 'signal' | 'out' }
+export interface SchematicBlock { ref: string; title: string; subtitle: string; kind: string; column: number; pins: SchematicPin[]; part?: string | null }
+export interface SchematicLink {
+  fromRef: string
+  fromPin: string
+  toRef: string
+  toPin: string
+  net: string
+  kind: string
+  inline: { kind: string; label: string }[]
+  note?: string | null
+}
+export interface Schematic { rails: { id: string; label: string; volts: number; color: string }[]; blocks: SchematicBlock[]; links: SchematicLink[] }
+
+export interface CircuitPlan {
+  supply: string
+  rails: Rail[]
+  bom: BomItem[]
+  strips: StripPlan[]
+  issues: DesignIssue[]
+  schematic: Schematic
+  runtime?: string | null
+}
+
+export interface CircuitLive { railLoadA: Record<string, number>; stripEndVolts: Record<string, number>; overload?: string | null }
 
 export interface DesignCheck {
   issues: DesignIssue[]
   power: PowerBudget
+  circuit: CircuitPlan
   entities: { objectId: string; name: string; kind: string; unit?: string | null }[]
   config: string
 }

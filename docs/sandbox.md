@@ -45,3 +45,13 @@ The world is saved to `/data/world.json` (volume `sandbox-data`).
 
 Run real ESPHome firmware compiled for ESPHome's `host` platform as a virtual ESP32 next to the
 simulated ones (Tasmota has no host build, so Sonoffs stay simulated).
+
+## Electrical design: power, schematic, 3D
+
+Every ESP/Pi build has a full electrical plan (`World/Circuit.cs`, `GET /api/devices/{id}/circuit`, and `circuit` in `POST /api/design/check`).
+
+- **Supply**: USB (0.5–3 A), Mean Well 5/12/24 V PSUs, a mains HLK-PM01 module, or an 18650 cell. The planner adds what the build needs to run: a buck converter (MP1584EN / LM2596HV / XL4015 / XL4016 / DDR-120B, sized with headroom) from 12/24 V down to 5 V for the board's VIN, a 24→12 V buck for 12 V strips, an error for 12 V parts on a 5 V supply, a TP4056 charger + RT9080 LDO + runtime estimate on a battery, fuse and varistor on mains.
+- **Rails**: source, 12 V, 5 V and 3.3 V with idle/peak load against each converter's rating.
+- **LED strips** (WS2812B 5 V, WS2815 12 V): length from LEDs and LEDs/m, voltage drop along the strip, recommended power-injection feeds (or your own count), feed wire gauge, fuse per feed, 1000 µF cap per feed, 330 Ω + 74AHCT125 on data, brightness cap or extra PSUs when the supply is too small, and data-line advice for long cable runs (twisted pair, sacrificial pixel, RS-485). Pixels regenerate data, so long strips need power injection, not repeaters.
+- **Live**: rail loads follow the real light state. An overloaded rail browns the board out. The 3D view tints the far end of a starved strip (blue fades first, then green), like real pixels.
+- **UI**: builder tabs Checks / Power plan / Schematic / 3D build / Parts list / YAML; the device inspector has a "Schematic & 3D" tab with a full-screen view. The BOM downloads as CSV.

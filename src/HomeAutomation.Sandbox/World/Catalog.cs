@@ -369,9 +369,18 @@ public static class Catalog
             Id = "ws2812b", Name = "WS2812B addressable LED strip", Category = "light", Interface = PartInterface.LedStrip, PinRoles = ["data"], OutputRoles = ["data"],
             Summary = "Individually addressable RGB LEDs, 5 V. Each LED draws up to 60 mA at full white.", Supply = "5V", ActiveMa = 1,
             EsphomePlatform = "esp32_rmt_led_strip",
-            DefaultOptions = new Dictionary<string, double> { ["leds"] = 60 },
+            DefaultOptions = new Dictionary<string, double> { ["leds"] = 60, ["perMeter"] = 60, ["dataWireM"] = 0.3, ["feedWireM"] = 1, ["feeds"] = 0 },
             Entities = [new() { Key = "light", Label = "", Kind = EntityKind.Light }],
-            Notes = ["Data line expects 0.7 x 5 V = 3.5 V; 3.3 V from an ESP is marginal. Use a 74AHCT125 level shifter.", "Budget 60 mA per LED at full white (60 LEDs = 3.6 A); power the strip from its own 5 V supply.", "Add a 330 ohm resistor on data and a 1000 uF capacitor across the supply."],
+            Notes = ["Data line expects 0.7 x 5 V = 3.5 V; 3.3 V from an ESP is marginal. Use a 74AHCT125 level shifter.", "Budget 60 mA per LED at full white (60 LEDs = 3.6 A); power the strip from its own 5 V supply.", "5 V strips lose voltage fast: inject power every 2 to 3 m at 60 LEDs/m or the far end turns orange.", "Add a 330 ohm resistor on data and a 1000 uF capacitor across the supply at each feed point.", "Each pixel regenerates the data signal, so long strips need power injection, not data repeaters."],
+        },
+        new()
+        {
+            Id = "ws2815", Name = "WS2815 12 V addressable LED strip", Category = "light", Interface = PartInterface.LedStrip, PinRoles = ["data"], OutputRoles = ["data"],
+            Summary = "12 V addressable RGB strip with a backup data line. A third of the current of a 5 V strip, so far less voltage drop.", Supply = "12V", ActiveMa = 1,
+            EsphomePlatform = "esp32_rmt_led_strip",
+            DefaultOptions = new Dictionary<string, double> { ["leds"] = 300, ["perMeter"] = 60, ["dataWireM"] = 0.3, ["feedWireM"] = 1, ["feeds"] = 0 },
+            Entities = [new() { Key = "light", Label = "", Kind = EntityKind.Light }],
+            Notes = ["About 18 W per metre at 60 LEDs/m (1.5 A/m at 12 V).", "Needs a 12 V supply; the ESP needs a buck converter down to 5 V.", "The backup data line (BI) keeps the rest of the strip working if one pixel dies.", "Data is still 5 V logic: use a 74AHCT125 from a 3.3 V ESP."],
         },
         new()
         {
