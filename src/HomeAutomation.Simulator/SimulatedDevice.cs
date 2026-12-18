@@ -39,7 +39,9 @@ public abstract class SimulatedDevice : IAsyncDisposable
     /// <summary>Optional artificial firmware latency applied before reacting to a command.</summary>
     public TimeSpan ResponseDelay { get; set; } = TimeSpan.Zero;
 
-    public bool IsConnected => _client?.IsConnected == true;
+    /// <summary>Connected, subscribed to its command topics and announced: commands sent now will be heard.</summary>
+    public bool IsConnected => _client?.IsConnected == true && _session == _client;
+    private IMqttClient? _session;
 
     /// <summary>When true the device reconnects and re-announces itself after losing the broker, like real firmware.</summary>
     public bool AutoReconnect { get; set; }
@@ -78,6 +80,7 @@ public abstract class SimulatedDevice : IAsyncDisposable
 
     private async Task SessionStartAsync(IMqttClient client, CancellationToken ct)
     {
+        _session = null;
         var (willTopic, willPayload) = LastWill;
         await client.ConnectAsync(new MqttClientOptionsBuilder()
             .WithTcpServer(_host, _port)
@@ -93,6 +96,7 @@ public abstract class SimulatedDevice : IAsyncDisposable
         foreach (var topic in CommandSubscriptions)
             await client.SubscribeAsync(topic, MqttQualityOfServiceLevel.AtLeastOnce, ct).ConfigureAwait(false);
         await AnnounceAsync().ConfigureAwait(false);
+        _session = client;
     }
 
     private async Task ReconnectLoopAsync(IMqttClient client)
