@@ -57,6 +57,9 @@ public sealed class MqttConnection : IMqttConnection, IAsyncDisposable
     public bool IsConnected => _client.IsConnected;
     public long ReconnectCount { get; private set; }
 
+    /// <summary>Recent messages received and sent, for the UI's traffic view.</summary>
+    public MqttTraffic Traffic { get; } = new();
+
     /// <summary>Starts the connection supervisor and waits (up to <paramref name="waitFor"/>) for the first connection.</summary>
     public async Task StartAsync(TimeSpan? waitFor = null, CancellationToken ct = default)
     {
@@ -134,12 +137,14 @@ public sealed class MqttConnection : IMqttConnection, IAsyncDisposable
             .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)
             .Build();
         await _client.PublishAsync(msg, ct).ConfigureAwait(false);
+        Traffic.Record("out", topic, payload, retain);
     }
 
     private async Task OnMessage(MqttApplicationMessageReceivedEventArgs e)
     {
         var app = e.ApplicationMessage;
         var message = new MqttMessage(app.Topic, app.Payload.ToArray(), app.Retain);
+        Traffic.Record("in", app.Topic, message.PayloadText, app.Retain);
         foreach (var (filter, handler) in _handlers)
         {
             if (!MqttTopic.Matches(filter, app.Topic)) continue;

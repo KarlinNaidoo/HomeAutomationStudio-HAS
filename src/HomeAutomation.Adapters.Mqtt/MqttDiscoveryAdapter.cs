@@ -263,6 +263,8 @@ public sealed class MqttDiscoveryAdapter(IMqttConnection mqtt, string discoveryP
             }
             var meta = entities.ToDictionary(e => "name." + e.ObjectId, e => e.Name ?? e.ObjectId);
             meta["protocol"] = "mqtt-discovery";
+            // Base topic ("lounge-climate") lets the UI attribute raw MQTT traffic to this device.
+            if (entities.Select(e => e.StateTopic ?? e.CommandTopic).FirstOrDefault(t => t is not null) is { } topic) meta["topic"] = topic.Split('/')[0];
             if (entities.Select(e => e.SuggestedArea).FirstOrDefault(x => !string.IsNullOrWhiteSpace(x)) is { } area) meta["area"] = area;
             return new DeviceDescriptor
             {

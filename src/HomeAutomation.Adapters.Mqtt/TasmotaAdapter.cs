@@ -194,17 +194,60 @@ public sealed class TasmotaAdapter(IMqttConnection mqtt) : IDeviceAdapter
         return changes.Count == 0 ? Task.CompletedTask : _ctx!.StateChangedAsync(id, changes).AsTask();
     }
 
-    private Task OnStateJsonAsync(string id, MqttMessage m)
+    private async Task OnStateJsonAsync(string id, MqttMessage m)
     {
         Interlocked.Increment(ref _messages);
-        if (!_devices.TryGetValue(id, out var entry)) return Task.CompletedTask;
+        if (!_devices.TryGetValue(id, out var entry)) return;
+        JsonObject j;
         try
         {
-            if (JsonNode.Parse(m.PayloadText) is not JsonObject j) return Task.CompletedTask;
-            var changes = ParseState(entry.Config, j);
-            return changes.Count == 0 ? Task.CompletedTask : _ctx!.StateChangedAsync(id, changes).AsTask();
+            if (JsonNode.Parse(m.PayloadText) is not JsonObject parsed) return;
+            j = parsed;
         }
-        catch (JsonException) { return Task.CompletedTask; }
+        catch (JsonException) { return; }
+        var changes = ParseState(entry.Config, j);
+        var diagnostics = ParseDiagnostics(j);
+        if (diagnostics.Count > 0)
+        {
+            bool first;
+            lock (entry)
+            {
+                first = !entry.HasDiagnostics;
+                entry.HasDiagnostics = true;
+            }
+            // Wi-Fi signal and uptime become capabilities the first time the device reports them.
+            if (first) await _ctx!.DeviceDiscoveredAsync(BuildDescriptor(id, entry)).ConfigureAwait(false);
+            foreach (var (k, v) in diagnostics) changes[k] = v;
+        }
+        if (changes.Count > 0) await _ctx!.StateChangedAsync(id, changes).ConfigureAwait(false);
+    }
+
+    public const string WifiSignalId = "wifi_signal:measurement";
+    public const string UptimeId = "uptime:measurement";
+
+    /// <summary>Wi-Fi signal (dBm) and uptime (seconds) from a tele/STATE payload.</summary>
+    public static Dictionary<string, object?> ParseDiagnostics(JsonObject j)
+    {
+        var result = new Dictionary<string, object?>();
+        if (j["Wifi"] is JsonObject wifi && wifi["Signal"] is JsonValue sig && sig.TryGetValue<double>(out var dbm))
+            result[WifiSignalId] = dbm;
+        if (j["UptimeSec"] is JsonValue us && us.TryGetValue<double>(out var secs))
+            result[UptimeId] = secs;
+        else if (j["Uptime"]?.ToString() is { } up && TryParseUptime(up, out var parsed))
+            result[UptimeId] = parsed;
+        return result;
+    }
+
+    /// <summary>Tasmota uptime "1T02:03:04" (days T hh:mm:ss) to seconds.</summary>
+    public static bool TryParseUptime(string s, out double seconds)
+    {
+        seconds = 0;
+        var t = s.IndexOf('T');
+        var days = 0;
+        if (t > 0 && !int.TryParse(s[..t], NumberStyles.Integer, CultureInfo.InvariantCulture, out days)) return false;
+        if (!TimeSpan.TryParseExact(s[(t + 1)..], @"hh\:mm\:ss", CultureInfo.InvariantCulture, out var time)) return false;
+        seconds = days * 86400 + time.TotalSeconds;
+        return true;
     }
 
     public static Dictionary<string, object?> ParseState(TasmotaDevice cfg, JsonObject j)
@@ -309,13 +352,23 @@ public sealed class TasmotaAdapter(IMqttConnection mqtt) : IDeviceAdapter
             }
         }
         string[] sensorKeys;
-        lock (entry) sensorKeys = entry.SensorKeys;
+        bool diagnostics;
+        lock (entry)
+        {
+            sensorKeys = entry.SensorKeys;
+            diagnostics = entry.HasDiagnostics;
+        }
         foreach (var key in sensorKeys)
         {
             var leaf = key[(key.LastIndexOf('_') + 1)..];
             var unit = leaf.Equals("temperature", StringComparison.OrdinalIgnoreCase) ? "°" + entry.TempUnit
                 : Units.FirstOrDefault(u => u.Key.Equals(leaf, StringComparison.OrdinalIgnoreCase)).Value;
             caps.Add(Capability.Create(key, CapabilityKinds.Measurement, false, string.IsNullOrEmpty(unit) ? null : unit, deviceClass: leaf));
+        }
+        if (diagnostics)
+        {
+            caps.Add(Capability.Create("wifi_signal", CapabilityKinds.Measurement, false, "dBm", deviceClass: "signal_strength"));
+            caps.Add(Capability.Create("uptime", CapabilityKinds.Measurement, false, "s", deviceClass: "duration"));
         }
         return new DeviceDescriptor
         {
@@ -337,5 +390,6 @@ public sealed class TasmotaAdapter(IMqttConnection mqtt) : IDeviceAdapter
         public TasmotaDevice Config = config;
         public string[] SensorKeys = [];
         public string TempUnit = "C";
+        public bool HasDiagnostics;
     }
 }

@@ -1,4 +1,4 @@
-import type { AutomationRule, DeviceMeta, EnergySummary, HistoryPoint, HomeConfig, HomeSettings, Room, StateValue } from './types'
+import type { AutomationRule, DeviceMeta, EnergySummary, HistoryPoint, HomeConfig, HomeSettings, MqttTrafficEntry, Room, StateValue } from './types'
 
 export class ApiError extends Error {
   constructor(
@@ -46,6 +46,7 @@ export const api = {
     call<{ points: HistoryPoint[] }>(
       `/api/history/${enc(deviceId)}/${enc(capabilityId)}?hours=${hours}${bucket ? `&bucket=${bucket}` : ''}`,
     ),
+  mqttTraffic: (after = 0) => call<{ capacity: number; messages: MqttTrafficEntry[] }>(`/api/mqtt/traffic?after=${after}`),
   energy: (days = 7) => call<EnergySummary>(`/api/energy/summary?days=${days}`),
   automations: () => call<AutomationRule[]>('/api/automations'),
   saveAutomation: (rule: AutomationRule) =>

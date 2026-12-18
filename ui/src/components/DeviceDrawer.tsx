@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState } from 'react'
+import { Fragment, useEffect, useMemo, useState } from 'react'
 import { api } from '../lib/api'
-import { componentLabel, deviceIcon, formatValue, protocolLabel } from '../lib/devices'
+import { componentLabel, deviceIcon, formatUptime, formatValue, isDiagnostic, protocolLabel, uptimeSeconds, wifiSignal } from '../lib/devices'
 import { timeAgo } from '../lib/format'
 import type { HomeState } from '../lib/homeState'
 import { displayName, effectiveValue, groupByComponent, isPending } from '../lib/homeState'
@@ -10,6 +10,7 @@ import type { Capability, DeviceSnapshot, StateValue } from '../lib/types'
 import { LineChart } from './charts/LineChart'
 import { DataTable } from './charts/DataTable'
 import { ColorPicker, Segmented, Slider, Switch } from './Controls'
+import { SignalBars } from './SignalBars'
 
 interface Props {
   home: HomeState
@@ -35,7 +36,8 @@ export function DeviceDrawer({ home, device, onClose, onCommand }: Props) {
   const groups = groupByComponent(d.capabilities)
   // A component with a single read-only value (e.g. "Energy power") becomes a compact reading tile.
   const isReading = (caps: Capability[]) => caps.length === 1 && (caps[0].kind === 'measurement' || caps[0].kind === 'binary_state')
-  const readings = groups.filter(([, caps]) => isReading(caps)).map(([component, caps]) => [component, caps[0]] as const)
+  const diagnostics = groups.filter(([, caps]) => caps.every(isDiagnostic))
+  const readings = groups.filter(([, caps]) => !caps.every(isDiagnostic)).filter(([, caps]) => isReading(caps)).map(([component, caps]) => [component, caps[0]] as const)
   const controlGroups = groups.filter(([, caps]) => !isReading(caps))
   const send = (cap: Capability, v: StateValue) => onCommand(id, cap.id, v)
   const val = (cap: Capability) => effectiveValue(home, id, cap.id)
@@ -156,8 +158,29 @@ export function DeviceDrawer({ home, device, onClose, onCommand }: Props) {
         <HistorySection home={home} device={device} />
 
         <section className="drawer-section">
-          <h3 className="section-title">Device info</h3>
+          <h3 className="section-title">Connection &amp; device info</h3>
           <dl className="info">
+            <dt>Status</dt>
+            <dd>
+              <span className={`pill ${device.online ? 'ok' : 'bad'}`}>{device.online ? 'Online' : 'Offline'}</span>
+            </dd>
+            <dt>Wi-Fi signal</dt>
+            <dd>
+              <SignalBars dbm={wifiSignal(device)} />
+            </dd>
+            <dt>Uptime</dt>
+            <dd>{uptimeSeconds(device) !== undefined ? formatUptime(uptimeSeconds(device)!) : '–'}</dd>
+            {diagnostics
+              .flatMap(([, caps]) => caps)
+              .filter((c) => c.deviceClass !== 'signal_strength' && c.deviceClass !== 'duration')
+              .map((c) => (
+                <Fragment key={c.id}>
+                  <dt>{componentLabel(home, id, c.component, d.metadata[`name.${c.component}`])}</dt>
+                  <dd>{formatValue(c, val(c))}</dd>
+                </Fragment>
+              ))}
+            <dt>Protocol</dt>
+            <dd>{protocolLabel(d.adapterId)}{d.metadata.topic ? ` · ${d.metadata.topic}` : ''}</dd>
             <dt>Manufacturer</dt>
             <dd>{d.manufacturer ?? '–'}</dd>
             <dt>Model</dt>
@@ -171,7 +194,9 @@ export function DeviceDrawer({ home, device, onClose, onCommand }: Props) {
               </>
             )}
             <dt>Last seen</dt>
-            <dd>{timeAgo(device.lastSeen)}</dd>
+            <dd>
+              {timeAgo(device.lastSeen)} <span className="muted">({new Date(device.lastSeen).toLocaleTimeString()})</span>
+            </dd>
             <dt>Device id</dt>
             <dd className="mono">{id}</dd>
           </dl>

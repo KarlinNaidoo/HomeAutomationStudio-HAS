@@ -10,8 +10,9 @@ import { EnergyPage } from './pages/EnergyPage'
 import { AutomationsPage } from './pages/AutomationsPage'
 import { ActivityPage } from './pages/ActivityPage'
 import { SettingsPage } from './pages/SettingsPage'
+import { NetworkPage } from './pages/NetworkPage'
 
-const PAGES: Page[] = ['home', 'devices', 'energy', 'automations', 'activity', 'settings']
+const PAGES: Page[] = ['home', 'devices', 'energy', 'network', 'automations', 'activity', 'settings']
 
 export default function App() {
   const { home, status, command } = useHome()
@@ -58,6 +59,7 @@ export function HomeView({ home, status, onCommand }: { home: HomeState; status:
       {page === 'home' && <HomePage home={home} status={status} onOpen={setOpenId} onCommand={onCommand} />}
       {page === 'devices' && <DevicesPage home={home} onOpen={setOpenId} />}
       {page === 'energy' && <EnergyPage home={home} onOpen={setOpenId} />}
+      {page === 'network' && <NetworkPage home={home} onOpen={setOpenId} />}
       {page === 'automations' && <AutomationsPage home={home} />}
       {page === 'activity' && <ActivityPage home={home} onOpen={setOpenId} />}
       {page === 'settings' && <SettingsPage home={home} />}

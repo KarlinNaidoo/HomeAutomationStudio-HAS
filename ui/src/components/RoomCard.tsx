@@ -1,4 +1,4 @@
-import { deviceIcon, glowColor, primaryToggle } from '../lib/devices'
+import { chipReading, deviceIcon, glowColor, primaryToggle } from '../lib/devices'
 import { formatPower } from '../lib/format'
 import type { HomeState } from '../lib/homeState'
 import { displayName, effectiveValue, isPending } from '../lib/homeState'
@@ -79,11 +79,13 @@ export function DeviceChip({ home, device, onOpen, onCommand }: Pick<Props, 'hom
   const toggle = primaryToggle(device)
   const on = toggle ? effectiveValue(home, id, toggle.id) === true : false
   const glow = glowColor(home, device) ?? (on ? 'var(--accent)' : undefined)
+  const reading = chipReading(home, device)
   return (
     <span className={`chip-d${on ? ' on' : ''}${device.online ? '' : ' offline'}`} style={glow ? { ['--led' as string]: glow } : undefined}>
       <button type="button" className="chip-open" onClick={() => onOpen(id)} aria-label={`Open ${name}`} title={name}>
         <Icon name={deviceIcon(device, home.config.devices[id]?.icon)} size={14} />
         <span className="chip-name">{name}</span>
+        {reading && <span className="chip-value">{reading}</span>}
         <i className={`dot${device.online ? '' : ' down'}`} aria-label={device.online ? 'Online' : 'Offline'} />
       </button>
       {toggle && (

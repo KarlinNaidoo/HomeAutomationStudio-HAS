@@ -1,4 +1,4 @@
-import { deviceIcon, deviceSummary, primaryToggle } from '../lib/devices'
+import { componentLabel, deviceIcon, deviceSummary, formatValue, primaryToggle, readingCapabilities, wifiSignal } from '../lib/devices'
 import { formatMoney, formatNumber, formatPower } from '../lib/format'
 import type { HomeState } from '../lib/homeState'
 import { displayName, effectiveValue, isPending } from '../lib/homeState'
@@ -9,6 +9,7 @@ import { usePowerHistory } from '../lib/usePowerHistory'
 import type { DeviceSnapshot, EnergySummary, StateValue } from '../lib/types'
 import { LineChart } from './charts/LineChart'
 import { Switch } from './Controls'
+import { SignalBars } from './SignalBars'
 
 const activityIcon = { command: 'power', automation: 'flow', online: 'wifi', offline: 'alert', discovered: 'sparkle', error: 'alert' } as const
 
@@ -162,6 +163,7 @@ export function RoomPanel({
       </div>
       <SensorChart key={`t-${name}`} home={home} devices={devices} deviceClass="temperature" label="Temperature" unit="°C" color="var(--series-1)" />
       <SensorChart key={`h-${name}`} home={home} devices={devices} deviceClass="humidity" label="Humidity" unit="%" color="var(--series-2)" />
+      <RoomReadings home={home} devices={devices} />
       <section className="side-section">
         <h3>Devices</h3>
         <ul className="device-rows">
@@ -181,6 +183,7 @@ export function RoomPanel({
                     <span className="muted">{deviceSummary(home, d)}</span>
                   </span>
                 </button>
+                {d.online && wifiSignal(d) !== undefined && <SignalBars dbm={wifiSignal(d)} showValue={false} />}
                 <span className={`pill ${d.online ? 'ok' : 'bad'}`}>{d.online ? 'Online' : 'Offline'}</span>
                 {t && (
                   <Switch
@@ -198,5 +201,35 @@ export function RoomPanel({
         </ul>
       </section>
     </div>
+  )
+}
+
+/** Every reading the room's devices report (pressure, soil, pipe temperatures...), labelled with the device's own names. */
+function RoomReadings({ home, devices }: { home: HomeState; devices: DeviceSnapshot[] }) {
+  const rows = devices.flatMap((d) =>
+    readingCapabilities(d).map((c) => ({
+      key: c.id + d.descriptor.id,
+      deviceId: d.descriptor.id,
+      label: componentLabel(home, d.descriptor.id, c.component, d.descriptor.metadata[`name.${c.component}`]),
+      device: displayName(home, d.descriptor.id),
+      value: d.online ? formatValue(c, effectiveValue(home, d.descriptor.id, c.id)) : 'Offline',
+    })),
+  )
+  if (rows.length === 0) return null
+  return (
+    <section className="side-section">
+      <h3>All readings</h3>
+      <dl className="readings-list">
+        {rows.map((r) => (
+          <div key={r.key} className="readings-row">
+            <dt>
+              {r.label}
+              <span className="muted"> · {r.device}</span>
+            </dt>
+            <dd>{r.value}</dd>
+          </div>
+        ))}
+      </dl>
+    </section>
   )
 }

@@ -20,6 +20,14 @@ vi.mock('./lib/api', () => ({
     history: () => Promise.resolve({ points: [] }),
     automations: () => Promise.resolve([]),
     home: () => Promise.reject(new Error('n/a')),
+    mqttTraffic: () =>
+      Promise.resolve({
+        capacity: 400,
+        messages: [
+          { seq: 1, time: '2026-12-18T10:00:00Z', direction: 'in', topic: 'hall/sensor/temp/state', payload: '21.4', retained: false },
+          { seq: 2, time: '2026-12-18T10:00:01Z', direction: 'in', topic: 'homeassistant/sensor/hall/temp/config', payload: '{}', retained: true },
+        ],
+      }),
   },
 }))
 
@@ -40,12 +48,17 @@ const sensor: DeviceSnapshot = {
     id: 'mqtt:sensor',
     name: 'Hall sensor',
     adapterId: 'mqtt',
-    capabilities: [{ id: 'temp:measurement', kind: 'measurement', component: 'temp', writable: false, unit: '°C', deviceClass: 'temperature' }],
-    metadata: {},
+    capabilities: [
+      { id: 'temp:measurement', kind: 'measurement', component: 'temp', writable: false, unit: '°C', deviceClass: 'temperature' },
+      { id: 'pressure:measurement', kind: 'measurement', component: 'pressure', writable: false, unit: 'hPa', deviceClass: 'atmospheric_pressure' },
+      { id: 'wifi_signal:measurement', kind: 'measurement', component: 'wifi_signal', writable: false, unit: 'dBm', deviceClass: 'signal_strength' },
+      { id: 'uptime:measurement', kind: 'measurement', component: 'uptime', writable: false, unit: 's', deviceClass: 'duration' },
+    ],
+    metadata: { topic: 'hall', 'name.pressure': 'Air pressure' },
   },
   online: true,
   lastSeen: '2026-12-18T10:00:00Z',
-  state: { 'temp:measurement': 21.4 },
+  state: { 'temp:measurement': 21.4, 'pressure:measurement': 1013, 'wifi_signal:measurement': -64, 'uptime:measurement': 3720 },
 }
 
 const config = (adopted: boolean, rooms: Record<string, string> = {}): HomeConfig => ({
@@ -207,5 +220,49 @@ describe('names and rooms', () => {
     expect(suggestRoom(withArea, 'mqtt:sensor')).toMatchObject({ roomId: 'kitchen', exists: true })
     const lounge = homeReducer(h, { type: 'device_added', device: { ...sensor.descriptor, id: 'x', name: 'Lounge Bulb' }, timestamp: 't' })
     expect(suggestRoom(lounge, 'x')).toMatchObject({ roomId: 'living-room', name: 'Living room' })
+  })
+})
+
+describe('device information', () => {
+  it('shows every reading of a room and the Wi-Fi health of its devices', () => {
+    render(<HomeView home={homeWith(true, { 'mqtt:sensor': 'kitchen' })} status="live" onCommand={() => {}} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Show Kitchen' }))
+    const panel = screen.getByRole('region', { name: 'Kitchen details' })
+    expect(within(panel).getByText('Air pressure')).toBeInTheDocument()
+    expect(within(panel).getByText(/^1.?013 hPa$/)).toBeInTheDocument()
+    expect(within(panel).getByRole('img', { name: 'Wi-Fi Good, -64 dBm' })).toBeInTheDocument()
+    // Diagnostics are not listed as room readings.
+    expect(within(panel).queryByText('Wifi signal')).not.toBeInTheDocument()
+  })
+
+  it('puts diagnostics in the drawer apart from readings', () => {
+    render(<HomeView home={homeWith()} status="live" onCommand={() => {}} />)
+    fireEvent.click(screen.getAllByRole('button', { name: 'Open Hall sensor' })[0])
+    const drawer = screen.getByRole('dialog', { name: 'Hall sensor details' })
+    expect(within(drawer).getByRole('img', { name: 'Wi-Fi Good, -64 dBm' })).toBeInTheDocument()
+    expect(within(drawer).getByText('1 h 2 min')).toBeInTheDocument()
+    expect(within(drawer).getByText('Air pressure')).toBeInTheDocument()
+  })
+
+  it('lists devices and live MQTT traffic on the Network page', async () => {
+    window.location.hash = '#/network'
+    render(<HomeView home={homeWith()} status="live" onCommand={() => {}} />)
+    expect(screen.getByRole('heading', { level: 1, name: 'Network' })).toBeInTheDocument()
+    const table = screen.getByRole('region', { name: 'Devices on the network' })
+    expect(within(table).getByRole('button', { name: 'Open Hall sensor' })).toHaveTextContent('1 h 2 min')
+    const log = await screen.findByRole('log', { name: 'Messages' })
+    expect(await within(log).findByText('hall/sensor/temp/state')).toBeInTheDocument()
+    expect(within(log).getByRole('button', { name: 'Hall sensor' })).toBeInTheDocument()
+    expect(within(log).queryByText(/homeassistant/)).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('checkbox', { name: /Hide discovery/ }))
+    expect(within(log).getByText('homeassistant/sensor/hall/temp/config')).toBeInTheDocument()
+  })
+
+  it('formats uptime and signal strength', async () => {
+    const { formatUptime, signalBars } = await import('./lib/devices')
+    expect(formatUptime(42)).toBe('42 s')
+    expect(formatUptime(3720)).toBe('1 h 2 min')
+    expect(formatUptime(93784)).toBe('1 d 2 h')
+    expect([-50, -64, -70, -80, -90].map(signalBars)).toEqual([4, 3, 2, 1, 0])
   })
 })

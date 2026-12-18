@@ -78,4 +78,15 @@ public class TasmotaParsingTests
     [InlineData("{\"mac\":\"x\"}")]
     [InlineData("garbage")]
     public void Malformed_config_is_rejected(string payload) => Assert.Null(TasmotaAdapter.ParseConfig(payload));
+
+    [Fact]
+    public void Reads_wifi_signal_and_uptime_from_state()
+    {
+        var j = (JsonObject)JsonNode.Parse("""{"Uptime":"1T02:03:04","POWER":"ON","Wifi":{"RSSI":72,"Signal":-64}}""")!;
+        var d = TasmotaAdapter.ParseDiagnostics(j);
+        Assert.Equal(-64.0, d[TasmotaAdapter.WifiSignalId]);
+        Assert.Equal(86400.0 + 2 * 3600 + 3 * 60 + 4, d[TasmotaAdapter.UptimeId]);
+        Assert.Equal(42.0, TasmotaAdapter.ParseDiagnostics((JsonObject)JsonNode.Parse("""{"UptimeSec":42}""")!)[TasmotaAdapter.UptimeId]);
+        Assert.Empty(TasmotaAdapter.ParseDiagnostics((JsonObject)JsonNode.Parse("""{"POWER":"OFF"}""")!));
+    }
 }

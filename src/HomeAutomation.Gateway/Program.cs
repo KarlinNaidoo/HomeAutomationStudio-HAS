@@ -61,7 +61,18 @@ var started = Stopwatch.StartNew();
 app.UseCors();
 app.UseWebSockets(new WebSocketOptions { KeepAliveInterval = TimeSpan.FromSeconds(20) });
 app.UseDefaultFiles();
-app.UseStaticFiles();
+// The page itself must never be cached, or a browser keeps showing the previous UI after an update;
+// the hashed /assets files it points to can be cached forever.
+var staticFiles = new StaticFileOptions
+{
+    OnPrepareResponse = ctx =>
+    {
+        var headers = ctx.Context.Response.Headers;
+        if (ctx.File.Name.EndsWith(".html", StringComparison.OrdinalIgnoreCase)) headers.CacheControl = "no-cache";
+        else if (ctx.Context.Request.Path.StartsWithSegments("/assets")) headers.CacheControl = "public, max-age=31536000, immutable";
+    },
+};
+app.UseStaticFiles(staticFiles);
 
 var api = app.MapGroup("/api");
 
@@ -83,6 +94,8 @@ api.MapGet("/health", (HomeEngine engine, MqttConnection mqtt, InMemoryEventBus 
         adapters,
     }, Json.Options, statusCode: healthy ? 200 : 503);
 });
+
+api.MapGet("/mqtt/traffic", (long? after, MqttConnection mqtt) => Results.Ok(new { capacity = mqtt.Traffic.Capacity, messages = mqtt.Traffic.Since(after ?? 0) }));
 
 api.MapGet("/devices", (DeviceRegistry registry) => registry.All().OrderBy(d => d.Descriptor.Name));
 
@@ -213,7 +226,7 @@ app.Map("/ws", (HttpContext http, DeviceRegistry registry, IEventBus bus) => Web
 
 // Single-page UI fallback when the UI is bundled into wwwroot.
 if (Directory.Exists(Path.Combine(app.Environment.ContentRootPath, "wwwroot")))
-    app.MapFallbackToFile("index.html");
+    app.MapFallbackToFile("index.html", staticFiles);
 
 // Make sure the automation engine subscribes at startup.
 app.Services.GetRequiredService<AutomationEngine>();

@@ -2,12 +2,13 @@ import type { ReactNode } from 'react'
 import { Icon } from '../lib/icons'
 import type { LinkStatus } from '../lib/useHome'
 
-export type Page = 'home' | 'devices' | 'energy' | 'automations' | 'activity' | 'settings'
+export type Page = 'home' | 'devices' | 'energy' | 'network' | 'automations' | 'activity' | 'settings'
 
 const NAV: { page: Page; label: string; icon: string }[] = [
   { page: 'home', label: 'Home', icon: 'home' },
   { page: 'devices', label: 'Devices', icon: 'grid' },
   { page: 'energy', label: 'Energy', icon: 'bolt' },
+  { page: 'network', label: 'Network', icon: 'wifi' },
   { page: 'automations', label: 'Automations', icon: 'flow' },
   { page: 'activity', label: 'Activity', icon: 'activity' },
   { page: 'settings', label: 'Settings', icon: 'settings' },

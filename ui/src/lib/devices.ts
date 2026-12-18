@@ -56,6 +56,7 @@ export function formatValue(c: Capability, v: StateValue | undefined): string {
     case 'measurement':
       if (typeof v !== 'number') return String(v)
       if (c.unit === 'W') return formatPower(v)
+      if (c.deviceClass === 'duration' && c.unit === 's') return formatUptime(v)
       return `${formatNumber(v)}${c.unit ? (c.unit.startsWith('°') ? c.unit : ` ${c.unit}`) : ''}`
     default:
       return String(v)
@@ -112,4 +113,69 @@ export function glowColor(home: Pick<HomeState, 'devices' | 'pending'>, d: Devic
 
 export function measurementCapabilities(d: DeviceSnapshot): Capability[] {
   return d.descriptor.capabilities.filter((c) => c.kind === 'measurement' || c.kind === 'binary_state' || c.kind === 'on_off')
+}
+
+/** Connection health values (Wi-Fi signal, uptime) shown apart from the device's real readings. */
+export function isDiagnostic(c: Capability): boolean {
+  return c.deviceClass === 'signal_strength' || c.deviceClass === 'duration' || c.component === 'wifi_signal' || c.component === 'uptime'
+}
+
+/** Measurements and sensor states that describe the room or the appliance (not the device's own health). */
+export function readingCapabilities(d: DeviceSnapshot): Capability[] {
+  return d.descriptor.capabilities.filter((c) => (c.kind === 'measurement' || c.kind === 'binary_state') && !isDiagnostic(c))
+}
+
+export function wifiSignal(d: DeviceSnapshot): number | undefined {
+  const c = d.descriptor.capabilities.find((x) => x.kind === 'measurement' && (x.deviceClass === 'signal_strength' || x.component === 'wifi_signal'))
+  const v = c ? d.state[c.id] : undefined
+  return typeof v === 'number' ? v : undefined
+}
+
+export function uptimeSeconds(d: DeviceSnapshot): number | undefined {
+  const c = d.descriptor.capabilities.find((x) => x.kind === 'measurement' && (x.component === 'uptime' || (x.deviceClass === 'duration' && x.unit === 's')))
+  const v = c ? d.state[c.id] : undefined
+  return typeof v === 'number' ? v : undefined
+}
+
+/** RSSI to 0-4 bars: -50 dBm or better is excellent, -85 dBm or worse barely works. */
+export function signalBars(dbm: number): number {
+  if (dbm >= -55) return 4
+  if (dbm >= -65) return 3
+  if (dbm >= -75) return 2
+  if (dbm >= -85) return 1
+  return 0
+}
+
+export function signalWord(dbm: number): string {
+  return ['Very weak', 'Weak', 'Fair', 'Good', 'Excellent'][signalBars(dbm)]
+}
+
+/** 93784 s -> "1 d 2 h", 3720 s -> "1 h 2 min", 42 s -> "42 s". */
+export function formatUptime(seconds: number): string {
+  const s = Math.max(0, Math.round(seconds))
+  const d = Math.floor(s / 86400)
+  const h = Math.floor((s % 86400) / 3600)
+  const m = Math.floor((s % 3600) / 60)
+  if (d > 0) return `${d} d ${h} h`
+  if (h > 0) return `${h} h ${m} min`
+  if (m > 0) return `${m} min`
+  return `${s} s`
+}
+
+/** Short text for a room chip: a sensor's main reading or a meter's power; switchable devices show their switch instead. */
+export function chipReading(home: Pick<HomeState, 'devices' | 'pending'>, d: DeviceSnapshot): string | undefined {
+  if (!d.online) return undefined
+  const id = d.descriptor.id
+  const power = d.descriptor.capabilities.find((c) => c.id === 'energy_power:measurement')
+  if (power) {
+    const v = effectiveValue(home, id, power.id)
+    return typeof v === 'number' ? formatPower(v) : undefined
+  }
+  if (primaryToggle(d)) return undefined
+  const caps = readingCapabilities(d)
+  const first = caps.find((c) => c.deviceClass === 'temperature') ?? caps.find((c) => c.kind === 'measurement') ?? caps[0]
+  if (!first) return undefined
+  const v = effectiveValue(home, id, first.id)
+  if (first.kind === 'measurement' && typeof v === 'number' && first.deviceClass === 'temperature') return `${formatNumber(v)}°`
+  return formatValue(first, v)
 }

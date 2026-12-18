@@ -103,6 +103,15 @@ export interface HistoryPoint {
   max?: number
 }
 
+export interface MqttTrafficEntry {
+  seq: number
+  time: string
+  direction: 'in' | 'out'
+  topic: string
+  payload: string
+  retained: boolean
+}
+
 export interface EnergySummary {
   historyAvailable: boolean
   today: string
