@@ -1,6 +1,7 @@
 # Home Automation Studio - full stack.
 #   docker compose up -d                      real devices
 #   docker compose --profile sim up -d        plus simulated devices (no hardware needed)
+#   docker compose --profile sandbox up -d    plus the device sandbox (virtual house + UI on :8070)
 # Works with `podman compose` too: images are fully qualified and nothing needs privileged mode.
 name: has
 
@@ -80,7 +81,28 @@ services:
     depends_on:
       mqtt: { condition: service_healthy }
 
+  # Device simulation sandbox: build virtual devices from boards and parts, watch them boot, join Wi-Fi,
+  # get discovered by the hub and stream data. UI at http://localhost:8070.
+  sandbox:
+    profiles: ["sandbox"]
+    build: { context: ., dockerfile: docker/sandbox.Dockerfile, secrets: [extra_ca] }
+    image: localhost/has-sandbox:latest
+    restart: unless-stopped
+    ports: ["8070:8070"]
+    environment:
+      Sandbox__MqttHost: mqtt
+      Sandbox__MqttPort: "1883"
+      Sandbox__HubUrl: http://core:8080
+      Sandbox__AnalyticsUrl: http://analytics:8090
+      Sandbox__HubPublicUrl: ${HAS_HUB_PUBLIC_URL:-http://localhost:8080}
+    volumes:
+      - sandbox-data:/data
+    depends_on:
+      mqtt: { condition: service_healthy }
+      core: { condition: service_started }
+
 volumes:
+  sandbox-data:
   mqtt-data:
   core-data:
   tsdb-data:

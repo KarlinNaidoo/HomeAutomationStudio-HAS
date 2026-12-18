@@ -1,0 +1,263 @@
+import { useEffect, useMemo, useState } from 'react'
+import { api } from '../lib/api'
+import type { BoardSpec, Catalog, DesignCheck, DeviceConfig, DeviceView, PartConfig, PartSpec, PinInfo, WorldView } from '../lib/types'
+import { Issues, SUPPLIES } from './DeviceInspector'
+
+const CATEGORY: Record<string, string> = { sensor: 'Sensors', light: 'Lights', actuator: 'Relays & actuators', input: 'Inputs', internal: 'Built in' }
+const DRIVES = ['light', 'heater', 'pump', 'geyser', 'appliance']
+
+const has = (p: PinInfo, flag: string) => p.flags.split(', ').includes(flag)
+const risky = (p: PinInfo) => ['Flash', 'Strapping', 'Usb', 'Uart0', 'OnboardLed'].some((f) => has(p, f))
+
+export function slug(s: string) {
+  return s.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'part'
+}
+
+/** Picks sensible pins for a new part: I2C on the board's default bus, analog on ADC1, the rest on free safe GPIOs. */
+export function autoPins(board: BoardSpec, spec: PartSpec, parts: PartConfig[], catalog: Catalog): Record<string, string> {
+  const used = new Set<string>()
+  for (const p of parts) {
+    const s = catalog.parts.find((x) => x.id === p.part)
+    for (const pin of Object.values(p.pins)) if (s?.interface !== 'I2c' && s?.interface !== 'OneWire') used.add(pin)
+    if (s?.interface === 'I2c') { used.add(p.pins.sda); used.add(p.pins.scl) }
+  }
+  const pins: Record<string, string> = {}
+  if (spec.interface === 'I2c') return { sda: board.defaultSda, scl: board.defaultScl }
+  if (spec.interface === 'OneWire') {
+    const bus = parts.find((p) => catalog.parts.find((x) => x.id === p.part)?.interface === 'OneWire')
+    if (bus) return { data: bus.pins.data }
+  }
+  for (const role of spec.pinRoles) {
+    const needsOut = spec.outputRoles.includes(role)
+    const pick = board.pins.find((p) => !used.has(p.name) && !risky(p)
+      && (spec.interface === 'Adc' ? has(p, 'Adc1') : needsOut ? has(p, 'Output') : has(p, 'Input')))
+    if (pick) { pins[role] = pick.name; used.add(pick.name) }
+  }
+  return pins
+}
+
+export function DeviceBuilder({ catalog, world, device, roomId, onClose, onSaved }: {
+  catalog: Catalog
+  world: WorldView
+  device?: DeviceView
+  roomId?: string
+  onClose: () => void
+  onSaved: (id: string) => void
+}) {
+  const editing = !!device
+  const [boardId, setBoardId] = useState(device?.config.board ?? 'esp32-c6')
+  const board = catalog.boards.find((b) => b.id === boardId)!
+  const [name, setName] = useState(device?.config.name ?? '')
+  const [room, setRoom] = useState(device?.config.roomId ?? roomId ?? world.rooms[0]?.config.id ?? '')
+  const [firmware, setFirmware] = useState(device?.config.firmware ?? board.firmwares[0])
+  const [supplyMa, setSupplyMa] = useState(device?.config.supplyMa ?? 2000)
+  const [parts, setParts] = useState<PartConfig[]>(device?.config.parts ?? [])
+  const [fresh, setFresh] = useState(false)
+  const [check, setCheck] = useState<DesignCheck | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [saving, setSaving] = useState(false)
+  const [picker, setPicker] = useState(false)
+
+  useEffect(() => { if (!board.firmwares.includes(firmware)) setFirmware(board.firmwares[0]) }, [board, firmware])
+
+  const draft: Partial<DeviceConfig> = useMemo(() => ({
+    id: device?.id ?? 'draft', name: name || 'New device', roomId: room, mac: device?.config.mac ?? '000000000000', board: boardId, firmware,
+    parts: board.isProduct ? [] : parts, supplyMa, powered: true, provisioned: true,
+  }), [device, name, room, boardId, firmware, parts, supplyMa, board.isProduct])
+
+  useEffect(() => {
+    const t = setTimeout(() => api.check(draft).then(setCheck).catch(() => {}), 200)
+    return () => clearTimeout(t)
+  }, [draft])
+
+  const addPart = (spec: PartSpec) => {
+    const base = slug(spec.entities.length === 1 && spec.category !== 'internal' ? spec.name.split(' ')[0] : spec.id)
+    let id = base
+    for (let i = 2; parts.some((p) => p.id === id); i++) id = `${base}_${i}`
+    const label = spec.id === 'wifi-signal' ? 'WiFi Signal' : spec.id === 'uptime' ? 'Uptime' : spec.name.split(/[ /(]/)[0]
+    const p: PartConfig = {
+      id, part: spec.id, name: spec.category === 'sensor' || spec.category === 'internal' ? label : spec.name.split(' (')[0],
+      pins: autoPins(board, spec, parts, catalog), options: { ...spec.defaultOptions }, drives: spec.interface === 'Relay' ? 'light' : null,
+    }
+    setParts([...parts, p])
+    setPicker(false)
+  }
+
+  const update = (i: number, p: Partial<PartConfig>) => setParts(parts.map((x, n) => (n === i ? { ...x, ...p } : x)))
+
+  const save = async () => {
+    setSaving(true)
+    setError(null)
+    try {
+      if (editing) {
+        await api.updateDevice(device!.id, { name, roomId: room, parts, supplyMa, firmware })
+        onSaved(device!.id)
+      } else {
+        const d = await api.addDevice({ name, roomId: room, board: boardId, firmware, parts: board.isProduct ? undefined : parts, supplyMa, provisioned: !fresh })
+        onSaved(d.id)
+      }
+    } catch (e) {
+      setError((e as Error).message)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const errors = check?.issues.filter((i) => i.level === 'error').length ?? 0
+  const groups = ['Dev boards', 'Raspberry Pi', 'Sonoff (Tasmota)'] as const
+  const groupOf = (b: BoardSpec) => (b.isProduct ? groups[2] : b.family === 'rpi' ? groups[1] : groups[0])
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="modal glass" role="dialog" aria-label={editing ? 'Rewire device' : 'Build a device'} onClick={(e) => e.stopPropagation()}>
+        <div className="modal-head">
+          <h2>{editing ? `Rewire ${device!.config.name}` : 'Build a device'}</h2>
+          <button className="btn icon ghost" onClick={onClose} aria-label="Close">✕</button>
+        </div>
+        <div className="builder">
+          <section className="builder-boards">
+            {groups.map((g) => (
+              <div key={g}>
+                <h4>{g}</h4>
+                {catalog.boards.filter((b) => groupOf(b) === g).map((b) => (
+                  <button key={b.id} className={`board-card ${b.id === boardId ? 'on' : ''}`} disabled={editing && b.isProduct !== board.isProduct}
+                    onClick={() => { setBoardId(b.id); if (b.family === 'rpi') setSupplyMa(2500) }}>
+                    <strong>{b.name}</strong>
+                    <span className="muted small">{b.summary}</span>
+                    <span className="tags">{b.hasBle && <span className="tag">BLE</span>}{b.radio && <span className="tag">Thread/Zigbee</span>}<span className="tag">{b.pins.length || 'fixed'} pins</span></span>
+                  </button>
+                ))}
+              </div>
+            ))}
+          </section>
+
+          <section className="builder-main">
+            <div className="row wrap">
+              <label className="field grow"><span>Name</span><input value={name} placeholder="e.g. Study Climate" onChange={(e) => setName(e.target.value)} /></label>
+              <label className="field"><span>Room</span>
+                <select value={room} onChange={(e) => setRoom(e.target.value)}>{world.rooms.map((r) => <option key={r.config.id} value={r.config.id}>{r.config.name}</option>)}</select>
+              </label>
+              <label className="field"><span>Firmware</span>
+                <select value={firmware} onChange={(e) => setFirmware(e.target.value)}>
+                  {board.firmwares.map((f) => <option key={f} value={f}>{f === 'esphome' ? 'ESPHome' : f === 'tasmota' ? 'Tasmota' : 'HAS Pi agent'}</option>)}
+                </select>
+              </label>
+              {!board.isProduct && (
+                <label className="field"><span>Power supply</span>
+                  <select value={supplyMa} onChange={(e) => setSupplyMa(+e.target.value)}>{SUPPLIES.map(([ma, l]) => <option key={ma} value={ma}>{l}</option>)}</select>
+                </label>
+              )}
+            </div>
+            {!editing && (
+              <label className="small check"><input type="checkbox" checked={fresh} onChange={(e) => setFresh(e.target.checked)} /> Fresh out of the box (no Wi-Fi yet, onboard it with Improv)</label>
+            )}
+
+            {board.isProduct ? (
+              <p className="hint">{board.name} is a finished product: its relay{board.id === 'sonoff-dual' ? 's' : ''}{board.id === 'sonoff-pow' ? ' and power meter' : ''} are built in and it runs Tasmota.</p>
+            ) : (
+              <>
+                <div className="parts-head">
+                  <h3>Parts on the breadboard</h3>
+                  <button className="btn small primary" onClick={() => setPicker(!picker)}>＋ Add part</button>
+                </div>
+                {picker && (
+                  <div className="part-picker">
+                    {Object.entries(CATEGORY).map(([cat, label]) => (
+                      <div key={cat}>
+                        <h4>{label}</h4>
+                        <div className="part-grid">
+                          {catalog.parts.filter((p) => p.category === cat).map((p) => (
+                            <button key={p.id} className="part-card" onClick={() => addPart(p)}>
+                              <strong>{p.name}</strong>
+                              <span className="muted small">{p.summary}</span>
+                              <span className="tags"><span className="tag">{p.interface}</span><span className="tag">{p.supply}</span>{p.i2cAddress != null && <span className="tag">0x{p.i2cAddress.toString(16).toUpperCase()}</span>}</span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {parts.length === 0 && !picker && <p className="muted small">No parts yet. Add a sensor, LED strip or relay.</p>}
+                {parts.map((p, i) => {
+                  const spec = catalog.parts.find((s) => s.id === p.part)
+                  if (!spec) return null
+                  const partIssues = check?.issues.filter((x) => x.partId === p.id) ?? []
+                  return (
+                    <div key={i} className={`part-row ${partIssues.some((x) => x.level === 'error') ? 'has-error' : ''}`}>
+                      <div className="part-row-head">
+                        <input className="part-name" value={p.name} onChange={(e) => update(i, { name: e.target.value })} aria-label="Part name" />
+                        <span className="muted small">{spec.name}</span>
+                        <button className="btn icon ghost small" aria-label="Remove part" onClick={() => setParts(parts.filter((_, n) => n !== i))}>✕</button>
+                      </div>
+                      <div className="row wrap">
+                        {spec.pinRoles.map((role) => (
+                          <label key={role} className="field pin"><span>{role}</span>
+                            <select value={p.pins[role] ?? ''} onChange={(e) => update(i, { pins: { ...p.pins, [role]: e.target.value } })}>
+                              <option value="">—</option>
+                              {board.pins.map((pin) => (
+                                <option key={pin.name} value={pin.name} disabled={has(pin, 'Flash')}>
+                                  {pin.name}{pin.note ? ` · ${pin.note}` : ''}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                        ))}
+                        {Object.keys(spec.defaultOptions).concat(spec.interface === 'Relay' ? ['loadWatts'] : []).filter((k, n, a) => a.indexOf(k) === n).map((k) => (
+                          <label key={k} className="field opt"><span>{OPTION_LABEL[k] ?? k}</span>
+                            <input type="number" value={p.options[k] ?? spec.defaultOptions[k] ?? 0} onChange={(e) => update(i, { options: { ...p.options, [k]: +e.target.value } })} />
+                          </label>
+                        ))}
+                        {spec.interface === 'Relay' && (
+                          <label className="field"><span>Drives</span>
+                            <select value={p.drives ?? 'appliance'} onChange={(e) => update(i, { drives: e.target.value })}>{DRIVES.map((d) => <option key={d}>{d}</option>)}</select>
+                          </label>
+                        )}
+                      </div>
+                      {spec.notes.length > 0 && <details className="notes small"><summary>Datasheet notes</summary><ul>{spec.notes.map((n) => <li key={n}>{n}</li>)}</ul></details>}
+                    </div>
+                  )
+                })}
+              </>
+            )}
+          </section>
+
+          <section className="builder-check">
+            <h3>Checks</h3>
+            {check ? <Issues issues={check.issues} /> : <p className="muted small">Checking…</p>}
+            {check && (
+              <>
+                <div className="power">
+                  <div className="power-bar"><span className="peak" style={{ width: `${Math.min(100, check.power.peakMa / check.power.supplyMa * 100)}%` }} /></div>
+                  <p className="small">{check.power.summary}</p>
+                </div>
+                <h4>The hub will see</h4>
+                <ul className="entity-list">
+                  {check.entities.map((e) => <li key={e.objectId}><span className="tag">{e.kind}</span> {e.name}{e.unit ? ` (${e.unit})` : ''}</li>)}
+                  {board.isProduct && <li className="muted small">Tasmota relays{board.id === 'sonoff-pow' ? ' and energy readings' : ''}</li>}
+                </ul>
+                <h4>{firmware === 'esphome' ? 'ESPHome YAML' : firmware === 'tasmota' ? 'Tasmota setup' : 'Agent config'}</h4>
+                <pre className="code small">{check.config}</pre>
+              </>
+            )}
+          </section>
+        </div>
+        <div className="modal-foot">
+          {error && <span className="hint bad">{error}</span>}
+          {errors > 0 && <span className="muted small">{errors} wiring error{errors > 1 ? 's' : ''}: the board will log them at boot, like real firmware.</span>}
+          <button className="btn ghost" onClick={onClose}>Cancel</button>
+          <button className="btn primary" disabled={saving || !name.trim() || !room} onClick={save}>{editing ? 'Flash & reboot' : 'Flash & power on'}</button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+const OPTION_LABEL: Record<string, string> = {
+  leds: 'LEDs',
+  holdSeconds: 'Hold (s)',
+  water: 'On geyser pipe (1/0)',
+  loadWatts: 'Load (W)',
+  interval: 'Interval (s)',
+  lampLux: 'Lamp (lx)',
+}

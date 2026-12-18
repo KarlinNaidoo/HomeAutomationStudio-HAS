@@ -12,6 +12,23 @@ namespace HomeAutomation.Simulator;
 /// </summary>
 public abstract class SimulatedDevice : IAsyncDisposable
 {
+    /// <summary>Lines the firmware would print on its serial console.</summary>
+    public event Action<string>? Serial;
+
+    /// <summary>Every MQTT message the device sends or receives (for packet sniffing in the sandbox).</summary>
+    public event Action<MqttTraffic>? Traffic;
+
+    /// <summary>Raised when an established broker session drops unexpectedly (not on <see cref="PowerCutAsync"/>).</summary>
+    public event Action? ConnectionLost;
+
+    /// <summary>IP address the device reports about itself (assigned by DHCP in the sandbox).</summary>
+    public string Ip { get; set; } = "192.168.1.50";
+
+    /// <summary>Retained discovery topics this firmware publishes; cleared on factory reset.</summary>
+    public virtual IEnumerable<string> DiscoveryTopics => [];
+
+    protected void Print(string line) => Serial?.Invoke(line);
+
     private IMqttClient? _client;
     private readonly SemaphoreSlim _publishLock = new(1, 1);
 
@@ -42,11 +59,15 @@ public abstract class SimulatedDevice : IAsyncDisposable
         client.ApplicationMessageReceivedAsync += async e =>
         {
             Interlocked.Increment(ref _commands);
+            var payloadText = Encoding.UTF8.GetString(e.ApplicationMessage.Payload.ToArray());
+            Traffic?.Invoke(new MqttTraffic(false, e.ApplicationMessage.Topic, payloadText, e.ApplicationMessage.Retain));
             if (ResponseDelay > TimeSpan.Zero) await Task.Delay(ResponseDelay).ConfigureAwait(false);
-            await OnCommandAsync(e.ApplicationMessage.Topic, Encoding.UTF8.GetString(e.ApplicationMessage.Payload.ToArray())).ConfigureAwait(false);
+            await OnCommandAsync(e.ApplicationMessage.Topic, payloadText).ConfigureAwait(false);
         };
         client.DisconnectedAsync += e =>
         {
+            if (e.ClientWasConnected && !_disposed && ReferenceEquals(_client, client))
+                ConnectionLost?.Invoke();
             // Only a session that was up and then lost starts the reconnect loop (like ESPHome/Tasmota firmware).
             if (AutoReconnect && e.ClientWasConnected && !_disposed && ReferenceEquals(_client, client))
                 _ = Task.Run(() => ReconnectLoopAsync(client));
@@ -62,6 +83,8 @@ public abstract class SimulatedDevice : IAsyncDisposable
             .WithTcpServer(_host, _port)
             .WithClientId(ClientId)
             .WithCleanSession()
+            .WithTimeout(TimeSpan.FromSeconds(5))
+            .WithKeepAlivePeriod(TimeSpan.FromSeconds(15))
             .WithWillTopic(willTopic)
             .WithWillPayload(willPayload)
             .WithWillRetain()
@@ -100,6 +123,7 @@ public abstract class SimulatedDevice : IAsyncDisposable
         await _publishLock.WaitAsync().ConfigureAwait(false);
         try
         {
+            Traffic?.Invoke(new MqttTraffic(true, topic, payload, retain));
             await _client.PublishAsync(new MqttApplicationMessageBuilder()
                 .WithTopic(topic).WithPayload(payload).WithRetainFlag(retain)
                 .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce).Build()).ConfigureAwait(false);
@@ -110,13 +134,20 @@ public abstract class SimulatedDevice : IAsyncDisposable
         }
     }
 
+    /// <summary>Factory reset: removes the device's retained discovery so the hub forgets it.</summary>
+    public async Task ClearDiscoveryAsync()
+    {
+        foreach (var t in DiscoveryTopics) await PublishAsync(t, "", retain: true).ConfigureAwait(false);
+    }
+
     /// <summary>Drops the TCP connection without a clean disconnect so the broker fires the last-will.</summary>
     public async Task PowerCutAsync()
     {
         if (_client is null) return;
         // Disposing without DISCONNECT makes the broker treat it as an unexpected drop.
-        _client.Dispose();
+        var client = _client;
         _client = null;
+        client.Dispose();
         await Task.CompletedTask;
     }
 
@@ -131,4 +162,10 @@ public abstract class SimulatedDevice : IAsyncDisposable
         _client?.Dispose();
         GC.SuppressFinalize(this);
     }
+}
+
+/// <summary>One MQTT message seen at the device.</summary>
+public sealed record MqttTraffic(bool Outbound, string Topic, string Payload, bool Retain)
+{
+    public DateTimeOffset At { get; init; } = DateTimeOffset.UtcNow;
 }

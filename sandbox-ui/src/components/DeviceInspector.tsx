@@ -1,0 +1,260 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { api } from '../lib/api'
+import type { DeviceView, WorldView } from '../lib/types'
+import { STAGE_LABEL, ago, fmtValue, signalBars, stageTone } from '../lib/format'
+import { Pipeline } from './Pipeline'
+import { SerialMonitor } from './SerialMonitor'
+import { LineChart, pushHistory } from './LineChart'
+
+type Tab = 'live' | 'serial' | 'wiring' | 'firmware'
+
+export function DeviceInspector({ device: d, world, serial, version, run, onEdit, onClose }: {
+  device: DeviceView
+  world: WorldView
+  serial: string[]
+  version: number
+  run: (p: Promise<unknown>) => void
+  onEdit: () => void
+  onClose: () => void
+}) {
+  const [tab, setTab] = useState<Tab>('live')
+  const tone = stageTone(d.stage)
+  const geyser = world.geysers[d.id]
+  const reeds = d.config.parts.filter((p) => p.part === 'reed')
+  const hasButton = d.config.board.startsWith('sonoff') || d.config.parts.some((p) => p.part === 'button')
+  const act = (action: string, args?: Record<string, string>) => run(api.act(d.id, action, args))
+
+  return (
+    <div className="panel glass inspector">
+      <div className="inspector-head">
+        <div>
+          <div className="eyebrow">{d.boardName} · {firmwareName(d.config.firmware)}</div>
+          <h2>{d.config.name}</h2>
+          <div className="meta">
+            <span className={`pill tone-${tone}`}>{STAGE_LABEL[d.stage]}</span>
+            {d.ip && <span className="mono small">{d.ip}</span>}
+            <span className="mono small muted">{d.config.mac.match(/.{2}/g)?.join(':')}</span>
+            <Bars rssi={d.rssi} />
+          </div>
+          {d.stageDetail && d.stage !== 'Online' && <p className={`hint ${tone === 'bad' ? 'bad' : ''}`}>{d.stageDetail}</p>}
+        </div>
+        <button className="btn icon ghost" onClick={onClose} aria-label="Close">✕</button>
+      </div>
+
+      <div className="actions">
+        <button className={`btn ${d.config.powered ? '' : 'primary'}`} onClick={() => act(d.config.powered ? 'power-off' : 'power-on')}>
+          {d.config.powered ? '⏻ Unplug' : '⏻ Plug in'}
+        </button>
+        <button className="btn" onClick={() => act('reboot')} disabled={!d.config.powered}>↻ Reset</button>
+        {hasButton && d.stage === 'Online' && <button className="btn" onClick={() => act('button')}>◉ Press button</button>}
+        {d.config.board === 'sonoff-dual' && d.stage === 'Online' && <button className="btn" onClick={() => act('button', { index: '2' })}>◉ Button 2</button>}
+        {reeds.map((p) => (
+          <button key={p.id} className="btn" onClick={() => act('contact', { part: p.id })}>
+            {d.contacts[p.id] ? `🚪 Close ${p.name}` : `🚪 Open ${p.name}`}
+          </button>
+        ))}
+        {geyser && <button className="btn" onClick={() => act('shower')}>🚿 Run a shower</button>}
+        {!d.config.board.startsWith('sonoff') && <button className="btn" onClick={onEdit}>✎ Rewire</button>}
+        <button className="btn ghost" onClick={() => { if (confirm('Factory reset wipes Wi-Fi and removes the device from the hub.')) act('factory-reset') }}>Factory reset</button>
+        <button className="btn ghost danger" onClick={() => { if (confirm(`Remove ${d.config.name} from the house?`)) { run(api.removeDevice(d.id)); onClose() } }}>Remove</button>
+      </div>
+
+      {d.stage === 'Provisioning' && <Provision device={d} world={world} run={run} />}
+
+      {geyser && (
+        <div className="geyser">
+          <div className="tank" style={{ ['--fill' as string]: `${Math.min(100, Math.max(0, (geyser.waterTemp - 15) / 55 * 100))}%` }}>
+            <span>{geyser.waterTemp.toFixed(1)} °C</span>
+          </div>
+          <div>
+            <strong>Geyser {geyser.heating ? 'heating · 3 kW' : geyser.relayOn ? 'at temperature (thermostat open)' : 'switched off'}</strong>
+            <p className="muted small">150 L cylinder, thermostat {geyser.setpoint} °C. Turn the relay on from the hub and watch the POW report 3 kW until the thermostat opens.</p>
+          </div>
+        </div>
+      )}
+
+      <Pipeline device={d} hubReachable={world.hub.hubReachable} />
+
+      <div className="tabs" role="tablist">
+        {(['live', 'serial', 'wiring', 'firmware'] as Tab[]).map((t) => (
+          <button key={t} role="tab" aria-selected={tab === t} className={`tab ${tab === t ? 'on' : ''}`} onClick={() => setTab(t)}>
+            {t === 'live' ? 'Live data' : t === 'serial' ? 'Serial monitor' : t === 'wiring' ? 'Wiring & power' : 'Firmware config'}
+          </button>
+        ))}
+      </div>
+
+      {tab === 'live' && <LiveData d={d} />}
+      {tab === 'serial' && <SerialMonitor deviceId={d.id} live={serial} version={version} />}
+      {tab === 'wiring' && <Wiring d={d} world={world} run={run} />}
+      {tab === 'firmware' && <Firmware d={d} />}
+    </div>
+  )
+}
+
+function firmwareName(f: string) {
+  return f === 'esphome' ? 'ESPHome' : f === 'tasmota' ? 'Tasmota 14.4' : 'HAS Pi agent'
+}
+
+function Bars({ rssi }: { rssi: number }) {
+  const n = signalBars(rssi)
+  return (
+    <span className="bars" title={`${rssi} dBm`}>
+      {[1, 2, 3, 4].map((i) => <span key={i} className={i <= n ? 'on' : ''} style={{ height: 3 + i * 3 }} />)}
+      <span className="small mono">{rssi} dBm</span>
+    </span>
+  )
+}
+
+function Provision({ device: d, world, run }: { device: DeviceView; world: WorldView; run: (p: Promise<unknown>) => void }) {
+  const [ssid, setSsid] = useState(world.network.ssid)
+  const [password, setPassword] = useState('')
+  const via = d.config.firmware === 'esphome'
+    ? (world.devices.find((x) => x.id === d.id)?.config.board === 'esp8266-d1mini' ? 'Improv Serial (web.esphome.io over USB)' : 'Improv over Bluetooth')
+    : d.config.firmware === 'tasmota' ? 'the Tasmota hotspot web page' : 'Raspberry Pi Imager'
+  return (
+    <div className="provision">
+      <strong>This board has no Wi-Fi credentials yet</strong>
+      <p className="muted small">Give it your network through {via}. Type the password yourself, so you can see what a wrong one does.</p>
+      <div className="row">
+        <input aria-label="Wi-Fi network" value={ssid} onChange={(e) => setSsid(e.target.value)} />
+        <input aria-label="Wi-Fi password" placeholder="password" value={password} onChange={(e) => setPassword(e.target.value)} />
+        <button className="btn primary" onClick={() => run(api.act(d.id, 'provision', { ssid, password }))}>Send</button>
+      </div>
+    </div>
+  )
+}
+
+function LiveData({ d }: { d: DeviceView }) {
+  const hist = useRef(new Map<string, number[]>())
+  const last = useRef<Record<string, unknown>>({})
+  const [chartKey, setChartKey] = useState<string | null>(null)
+
+  // Record each new numeric reading as a point (browser-side, real time).
+  for (const [k, v] of Object.entries(d.readings)) {
+    if (typeof v === 'number' && last.current[k] !== v) pushHistory(hist.current, k, v)
+    last.current[k] = v
+  }
+  const numeric = Object.keys(d.readings).filter((k) => typeof d.readings[k] === 'number')
+  const key = chartKey && numeric.includes(chartKey) ? chartKey : numeric.find((k) => !k.includes('wifi') && !k.includes('uptime')) ?? numeric[0]
+  const state = d.hub?.state ?? {}
+  const hubValue = (k: string) => {
+    for (const suffix of ['measurement', 'binary_state', 'on_off']) {
+      const v = state[`${k}:${suffix}`]
+      if (v !== undefined) return v
+    }
+    if (k.startsWith('relay') && state['relay:on_off'] !== undefined && k === 'relay1') return state['relay:on_off']
+    return undefined
+  }
+  const rows = Object.entries(d.readings)
+  if (rows.length === 0) return <p className="muted small pad">No readings yet. The device publishes once it is online.</p>
+  return (
+    <div className="live">
+      {key && hist.current.get(key) && (
+        <LineChart values={hist.current.get(key)!} unit="" label={key.replace(/_/g, ' ')} stepMinutes={5 / 60} sim={false} decimals={2} />
+      )}
+      <table className="readings">
+        <thead><tr><th>Entity</th><th>Device sent</th><th>Hub has</th></tr></thead>
+        <tbody>
+          {rows.map(([k, v]) => {
+            const hv = hubValue(k)
+            const match = hv !== undefined && fmtValue(hv) === fmtValue(v)
+            return (
+              <tr key={k} className={typeof v === 'number' ? `clickable ${key === k ? 'sel' : ''}` : ''} onClick={() => typeof v === 'number' && setChartKey(k)}>
+                <td className="mono small">{k}</td>
+                <td className="mono">{fmtValue(v)}</td>
+                <td className={`mono ${hv === undefined ? 'muted' : match ? 'ok-text' : ''}`}>{hv === undefined ? '—' : fmtValue(hv)}</td>
+              </tr>
+            )
+          })}
+        </tbody>
+      </table>
+      <p className="muted small">Readings include each part&apos;s datasheet accuracy, resolution, lag and noise. {d.onlineSince && `Online for ${ago(d.onlineSince)}.`}</p>
+    </div>
+  )
+}
+
+function Wiring({ d, world, run }: { d: DeviceView; world: WorldView; run: (p: Promise<unknown>) => void }) {
+  const [ssid, setSsid] = useState(d.config.wifiSsid ?? '')
+  const [password, setPassword] = useState(d.config.wifiPassword ?? '')
+  const pct = Math.min(100, (d.power.peakMa / d.power.supplyMa) * 100)
+  const now = Math.min(100, (d.currentMa / d.power.supplyMa) * 100)
+  return (
+    <div className="wiring">
+      <table className="readings">
+        <thead><tr><th>Part</th><th>Wiring</th></tr></thead>
+        <tbody>
+          {d.config.parts.map((p) => (
+            <tr key={p.id}>
+              <td><strong>{p.name}</strong><span className="muted small block">{p.part}{p.drives ? ` → ${p.drives}` : ''}</span></td>
+              <td className="mono small">{Object.entries(p.pins).map(([r, pin]) => `${r}→${pin}`).join('  ') || (d.config.board.startsWith('sonoff') ? 'built in' : 'internal')}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <Issues issues={d.issues} />
+      <div className="power">
+        <div className="power-bar" role="meter" aria-valuenow={d.currentMa} aria-valuemax={d.power.supplyMa} aria-label="Current draw">
+          <span className="peak" style={{ width: `${pct}%` }} />
+          <span className="now" style={{ width: `${now}%` }} />
+        </div>
+        <p className="small">{d.power.summary} Drawing {(d.currentMa / 1000).toFixed(2)} A now.</p>
+        <label className="field inline">
+          <span>Power supply</span>
+          <select value={d.config.supplyMa} onChange={(e) => run(api.updateDevice(d.id, { supplyMa: +e.target.value }))}>
+            {SUPPLIES.map(([ma, label]) => <option key={ma} value={ma}>{label}</option>)}
+          </select>
+        </label>
+      </div>
+      <div className="creds">
+        <strong className="small">Wi-Fi stored on the device</strong>
+        <div className="row">
+          <input aria-label="Stored SSID" value={ssid} onChange={(e) => setSsid(e.target.value)} />
+          <input aria-label="Stored password" value={password} onChange={(e) => setPassword(e.target.value)} />
+          <button className="btn small" onClick={() => run(api.updateDevice(d.id, { wifiSsid: ssid, wifiPassword: password }))}>Save & reboot</button>
+        </div>
+        {(ssid !== world.network.ssid || password !== world.network.password) && <p className="hint warn small">These don&apos;t match the router, so the device won&apos;t be able to join.</p>}
+      </div>
+    </div>
+  )
+}
+
+export const SUPPLIES: [number, string][] = [
+  [500, 'Laptop USB port (0.5 A)'],
+  [1000, 'USB charger 5 V 1 A'],
+  [2000, 'USB charger 5 V 2 A'],
+  [2500, 'Pi supply 5 V 2.5 A'],
+  [3000, 'USB-C 5 V 3 A'],
+  [5000, 'Mean Well 5 V 5 A'],
+  [10000, 'Mean Well 5 V 10 A'],
+]
+
+export function Issues({ issues }: { issues: { level: string; message: string }[] }) {
+  if (issues.length === 0) return <p className="hint ok small">✓ Wiring checks passed.</p>
+  return (
+    <ul className="issues">
+      {issues.map((i, n) => (
+        <li key={n} className={i.level}><span className="issue-tag">{i.level}</span>{i.message}</li>
+      ))}
+    </ul>
+  )
+}
+
+function Firmware({ d }: { d: DeviceView }) {
+  const [text, setText] = useState<string>('')
+  const [copied, setCopied] = useState(false)
+  const configKey = useMemo(() => JSON.stringify([d.config.parts, d.config.name, d.config.firmware]), [d.config.parts, d.config.name, d.config.firmware])
+  useEffect(() => {
+    fetch(`/api/devices/${d.id}/firmware`).then((r) => r.text()).then(setText).catch(() => setText('# could not load'))
+  }, [d.id, configKey])
+  const file = d.config.firmware === 'esphome' ? `${d.nodeName}.yaml` : d.config.firmware === 'tasmota' ? `${d.nodeName}-console.txt` : 'config.yaml'
+  return (
+    <div className="firmware">
+      <div className="row">
+        <span className="mono small">{file}</span>
+        <button className="btn small" onClick={() => { navigator.clipboard?.writeText(text); setCopied(true); setTimeout(() => setCopied(false), 1500) }}>{copied ? 'Copied' : 'Copy'}</button>
+        <a className="btn small" download={file} href={`data:text/plain;charset=utf-8,${encodeURIComponent(text)}`}>Download</a>
+      </div>
+      <pre className="code">{text}</pre>
+    </div>
+  )
+}

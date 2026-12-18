@@ -25,6 +25,7 @@
     <ProjectReference Include="..\..\src\HomeAutomation.Adapters.Mqtt\HomeAutomation.Adapters.Mqtt.csproj" />
     <ProjectReference Include="..\..\src\HomeAutomation.Simulator\HomeAutomation.Simulator.csproj" />
     <ProjectReference Include="..\..\src\HomeAutomation.Gateway\HomeAutomation.Gateway.csproj" />
+    <ProjectReference Include="..\..\src\HomeAutomation.Sandbox\HomeAutomation.Sandbox.csproj" Aliases="sandbox" />
   </ItemGroup>
 
 </Project>

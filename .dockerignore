@@ -6,3 +6,5 @@ ui/dist
 **/.pytest_cache
 .git
 data
+sandbox-ui/dist
+src/HomeAutomation.Sandbox/wwwroot/
