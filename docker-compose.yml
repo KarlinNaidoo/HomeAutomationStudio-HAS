@@ -1,0 +1,91 @@
+# Home Automation Studio - full stack.
+#   docker compose up -d                      real devices
+#   docker compose --profile sim up -d        plus simulated devices (no hardware needed)
+# Works with `podman compose` too: images are fully qualified and nothing needs privileged mode.
+name: has
+
+services:
+  mqtt:
+    image: docker.io/library/eclipse-mosquitto:2
+    restart: unless-stopped
+    ports: ["1883:1883"]
+    volumes:
+      - ./docker/mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - mqtt-data:/mosquitto/data
+    healthcheck:
+      test: ["CMD", "mosquitto_sub", "-t", "$$SYS/broker/uptime", "-C", "1", "-W", "3"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  nats:
+    image: docker.io/library/nats:2-alpine
+    restart: unless-stopped
+    command: ["-js", "-m", "8222"]
+    ports: ["4222:4222"]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8222/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  timescaledb:
+    image: docker.io/timescale/timescaledb:latest-pg17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: has
+      POSTGRES_PASSWORD: ${HAS_DB_PASSWORD:-change-me}
+      POSTGRES_DB: has
+    volumes:
+      - tsdb-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U has -d has"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  core:
+    build: { context: ., dockerfile: docker/core.Dockerfile, secrets: [extra_ca] }
+    image: localhost/has-core:latest
+    restart: unless-stopped
+    ports: ["8080:8080"]
+    environment:
+      Gateway__Mqtt__Host: mqtt
+      Gateway__Nats__Url: nats://nats:4222
+    volumes:
+      - core-data:/data
+    depends_on:
+      mqtt: { condition: service_healthy }
+      nats: { condition: service_healthy }
+
+  analytics:
+    build: { context: ./analytics, secrets: [extra_ca] }
+    image: localhost/has-analytics:latest
+    restart: unless-stopped
+    ports: ["8090:8090"]
+    environment:
+      NATS_URL: nats://nats:4222
+      DATABASE_URL: postgresql://has:${HAS_DB_PASSWORD:-change-me}@timescaledb:5432/has
+    depends_on:
+      nats: { condition: service_healthy }
+      timescaledb: { condition: service_healthy }
+
+  simulator:
+    profiles: ["sim"]
+    build: { context: ., dockerfile: docker/simulator.Dockerfile, secrets: [extra_ca] }
+    image: localhost/has-simulator:latest
+    restart: unless-stopped
+    environment:
+      MQTT_HOST: mqtt
+    depends_on:
+      mqtt: { condition: service_healthy }
+
+volumes:
+  mqtt-data:
+  core-data:
+  tsdb-data:
+
+secrets:
+  # Optional extra CA for builds behind a TLS-intercepting proxy; empty by default.
+  extra_ca:
+    file: ${HAS_EXTRA_CA:-./docker/no-extra-ca.pem}

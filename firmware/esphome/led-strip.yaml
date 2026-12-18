@@ -1,0 +1,73 @@
+# ESPHome config for an ESP32-S3 driving a WS2812B addressable LED strip.
+# Flash with: esphome run led-strip.yaml   (first time over USB, then over the air)
+# The hub discovers it automatically through MQTT discovery; no hub-side setup needed.
+substitutions:
+  name: led-strip
+  friendly_name: LED Strip
+  led_pin: GPIO48        # data pin of the strip (via a 3.3 V -> 5 V level shifter for long runs)
+  num_leds: "60"
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+
+esp32:
+  board: esp32-s3-devkitc-1
+  framework:
+    type: esp-idf
+
+logger:
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap: {}               # fallback hotspot if Wi-Fi is not reachable
+
+captive_portal:
+improv_serial:         # Wi-Fi onboarding over USB from the browser
+esp32_improv:          # Wi-Fi onboarding over Bluetooth (Improv BLE)
+  authorizer: none
+
+# Talk to Home Automation Studio's broker. Discovery uses the standard "homeassistant" prefix.
+mqtt:
+  broker: !secret mqtt_broker      # IP or hostname of the hub
+  username: !secret mqtt_username
+  password: !secret mqtt_password
+  discovery: true
+  discovery_retain: true
+  topic_prefix: ${name}
+
+light:
+  - platform: esp32_rmt_led_strip
+    id: strip
+    name: LED Strip
+    pin: ${led_pin}
+    num_leds: ${num_leds}
+    chipset: WS2812
+    rgb_order: GRB
+    restore_mode: RESTORE_DEFAULT_OFF
+    effects:
+      - addressable_rainbow:
+          name: Rainbow
+      - addressable_color_wipe:
+          name: Color Wipe
+      - addressable_twinkle:
+          name: Twinkle
+
+binary_sensor:
+  - platform: gpio
+    pin:
+      number: GPIO0
+      inverted: true
+      mode: INPUT_PULLUP
+    name: Button
+    on_press:
+      - light.toggle: strip
+
+sensor:
+  - platform: wifi_signal
+    name: WiFi Signal
+    update_interval: 60s

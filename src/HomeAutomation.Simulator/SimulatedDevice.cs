@@ -23,22 +23,43 @@ public abstract class SimulatedDevice : IAsyncDisposable
     public TimeSpan ResponseDelay { get; set; } = TimeSpan.Zero;
 
     public bool IsConnected => _client?.IsConnected == true;
+
+    /// <summary>When true the device reconnects and re-announces itself after losing the broker, like real firmware.</summary>
+    public bool AutoReconnect { get; set; }
+    private string? _host;
+    private int _port;
+    private bool _disposed;
     public int CommandsReceived => _commands;
     private int _commands;
 
     public async Task ConnectAsync(string host, int port, CancellationToken ct = default)
     {
+        _host = host;
+        _port = port;
         _client?.Dispose();
-        _client = new MqttClientFactory().CreateMqttClient();
-        _client.ApplicationMessageReceivedAsync += async e =>
+        var client = new MqttClientFactory().CreateMqttClient();
+        _client = client;
+        client.ApplicationMessageReceivedAsync += async e =>
         {
             Interlocked.Increment(ref _commands);
-            if (ResponseDelay > TimeSpan.Zero) await Task.Delay(ResponseDelay, ct).ConfigureAwait(false);
+            if (ResponseDelay > TimeSpan.Zero) await Task.Delay(ResponseDelay).ConfigureAwait(false);
             await OnCommandAsync(e.ApplicationMessage.Topic, Encoding.UTF8.GetString(e.ApplicationMessage.Payload.ToArray())).ConfigureAwait(false);
         };
+        client.DisconnectedAsync += e =>
+        {
+            // Only a session that was up and then lost starts the reconnect loop (like ESPHome/Tasmota firmware).
+            if (AutoReconnect && e.ClientWasConnected && !_disposed && ReferenceEquals(_client, client))
+                _ = Task.Run(() => ReconnectLoopAsync(client));
+            return Task.CompletedTask;
+        };
+        await SessionStartAsync(client, ct).ConfigureAwait(false);
+    }
+
+    private async Task SessionStartAsync(IMqttClient client, CancellationToken ct)
+    {
         var (willTopic, willPayload) = LastWill;
-        await _client.ConnectAsync(new MqttClientOptionsBuilder()
-            .WithTcpServer(host, port)
+        await client.ConnectAsync(new MqttClientOptionsBuilder()
+            .WithTcpServer(_host, _port)
             .WithClientId(ClientId)
             .WithCleanSession()
             .WithWillTopic(willTopic)
@@ -47,8 +68,25 @@ public abstract class SimulatedDevice : IAsyncDisposable
             .WithWillQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)
             .Build(), ct).ConfigureAwait(false);
         foreach (var topic in CommandSubscriptions)
-            await _client.SubscribeAsync(topic, MqttQualityOfServiceLevel.AtLeastOnce, ct).ConfigureAwait(false);
+            await client.SubscribeAsync(topic, MqttQualityOfServiceLevel.AtLeastOnce, ct).ConfigureAwait(false);
         await AnnounceAsync().ConfigureAwait(false);
+    }
+
+    private async Task ReconnectLoopAsync(IMqttClient client)
+    {
+        var delay = TimeSpan.FromMilliseconds(500);
+        while (!_disposed && ReferenceEquals(_client, client) && !client.IsConnected)
+        {
+            await Task.Delay(delay).ConfigureAwait(false);
+            try
+            {
+                await SessionStartAsync(client, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                delay = TimeSpan.FromTicks(Math.Min(delay.Ticks * 2, TimeSpan.FromSeconds(10).Ticks));
+            }
+        }
     }
 
     /// <summary>Publishes discovery + online + initial state, as the firmware does on boot.</summary>
@@ -84,6 +122,7 @@ public abstract class SimulatedDevice : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        _disposed = true;
         if (_client is { IsConnected: true })
         {
             try { await _client.DisconnectAsync(new MqttClientDisconnectOptionsBuilder().WithReason(MqttClientDisconnectOptionsReason.DisconnectWithWillMessage).Build()).ConfigureAwait(false); }

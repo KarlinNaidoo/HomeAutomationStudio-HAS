@@ -153,12 +153,13 @@ public class EndToEndTests(ITestOutputHelper output)
         await using var _ = h;
         await using var __ = home;
 
+        foreach (var d in home.All) d.AutoReconnect = true;
         await h.Broker.RestartAsync(TimeSpan.FromMilliseconds(300));
         await Wait.UntilAsync(() => h.Mqtt.ReconnectCount >= 1 && h.Mqtt.IsConnected, TimeSpan.FromSeconds(10), "hub reconnects");
 
-        // Devices reconnect too (firmware does this on its own); simulate their reboot.
-        await home.ConnectAllAsync("127.0.0.1", h.Broker.Port);
-        await Task.Delay(200);
+        // Devices reconnect on their own (like real firmware) and re-announce; the broker lost all retained state.
+        await Wait.UntilAsync(() => home.All.All(d => d.IsConnected), TimeSpan.FromSeconds(10), "devices reconnect");
+        await Wait.UntilAsync(() => h.Registry.All().All(d => d.Online));
         Assert.True((await h.SendAsync(Kitchen, "relay:on_off", true)).Success);
         await Wait.UntilAsync(() => home.KitchenLight.Power(), because: "subscriptions restored after reconnect");
         await home.KitchenLight.PressButtonAsync();

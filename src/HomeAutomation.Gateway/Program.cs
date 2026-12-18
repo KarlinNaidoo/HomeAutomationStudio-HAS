@@ -8,6 +8,14 @@ using HomeAutomation.Core.Model;
 using HomeAutomation.Gateway.Services;
 using Microsoft.Extensions.Options;
 
+// Container liveness probe (the runtime image has no curl): `dotnet HomeAutomation.Gateway.dll --healthcheck`.
+if (args is ["--healthcheck"])
+{
+    using var probe = new HttpClient { Timeout = TimeSpan.FromSeconds(2) };
+    try { return (await probe.GetAsync("http://127.0.0.1:8080/api/live")).IsSuccessStatusCode ? 0 : 1; }
+    catch { return 1; }
+}
+
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.Configure<GatewayOptions>(builder.Configuration.GetSection("Gateway"));
 builder.Services.ConfigureHttpJsonOptions(o => Json.Configure(o.SerializerOptions));
@@ -45,6 +53,8 @@ app.UseDefaultFiles();
 app.UseStaticFiles();
 
 var api = app.MapGroup("/api");
+
+api.MapGet("/live", () => Results.Ok(new { status = "alive" }));
 
 api.MapGet("/health", (HomeEngine engine, MqttConnection mqtt, InMemoryEventBus bus) =>
 {
@@ -102,7 +112,8 @@ if (Directory.Exists(Path.Combine(app.Environment.ContentRootPath, "wwwroot")))
 // Make sure the automation engine subscribes at startup.
 app.Services.GetRequiredService<AutomationEngine>();
 
-app.Run();
+await app.RunAsync();
+return 0;
 
 public sealed record CommandRequest(string Capability, JsonElement Value);
 

@@ -10,6 +10,7 @@ Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
 AppDomain.CurrentDomain.ProcessExit += (_, _) => cts.Cancel();
 
 await using var home = new SimulatedHome();
+foreach (var d in home.All) d.AutoReconnect = true;
 while (true)
 {
     try
