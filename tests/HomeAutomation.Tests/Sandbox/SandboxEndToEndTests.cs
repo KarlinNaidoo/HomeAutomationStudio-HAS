@@ -102,7 +102,8 @@ public sealed class SandboxEndToEndTests : IAsyncLifetime
         await Wait.UntilAsync(() => strip.SerialTail().Any(l => l.Contains("Brownout detector was triggered")), Boot, "brownout");
         Assert.Equal(1, strip.Brownouts);
         await Wait.UntilAsync(() => strip.Stage == Stage.Online, Boot, "back after the reset");
-        Assert.Equal(false, _hub.StateOf(strip.HubId, "strip:on_off"));
+        // The rebooted strip comes back dark; the hub hears it once the node republishes its state.
+        await Wait.UntilAsync(() => Equals(_hub.StateOf(strip.HubId, "strip:on_off"), false), Boot, "hub sees the strip off after the reset");
     }
 
     [Fact]
