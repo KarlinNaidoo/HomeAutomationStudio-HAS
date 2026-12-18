@@ -142,7 +142,7 @@ public static class DeviceDesign
                 if (board.Family == "rpi" && p.Pins.GetValueOrDefault("data") is { } dp && !dp.Equals("GPIO18", StringComparison.OrdinalIgnoreCase))
                     issues.Add(new("error", $"{p.Name}: on a Raspberry Pi the WS281x driver needs GPIO18 (PWM).", p.Id));
                 if (!board.Is5VTolerant)
-                    issues.Add(new("warning", $"{p.Name}: 3.3 V data is below the strip's 3.5 V threshold. Add a 74AHCT125 level shifter.", p.Id));
+                    issues.Add(new("info", $"{p.Name}: 3.3 V data is below the strip's 3.5 V threshold, so the plan includes a 74AHCT125 level shifter (U7).", p.Id));
             }
             if (spec.Supply == "5V" && board.Family != "rpi")
                 issues.Add(new("info", $"{p.Name}: needs 5 V; take it from the 5V/VIN pin, not 3V3.", p.Id));
