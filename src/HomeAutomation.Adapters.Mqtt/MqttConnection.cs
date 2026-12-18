@@ -148,8 +148,11 @@ public sealed class MqttConnection : IMqttConnection, IAsyncDisposable
         }
     }
 
+    private int _disposed;
+
     public async ValueTask DisposeAsync()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) == 1) return;
         await _cts.CancelAsync().ConfigureAwait(false);
         if (_supervisor is not null) await _supervisor.ConfigureAwait(false);
         try
