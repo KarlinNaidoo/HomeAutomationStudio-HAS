@@ -46,7 +46,7 @@ export function DeviceTile({ home, device, onOpen, onCommand }: Props) {
       </div>
       <span className="tile-proto">
         {!device.online && <i className="dot down" />}
-        {protocolLabel(device.descriptor.adapterId)}
+        {protocolLabel(device.descriptor)}
       </span>
     </article>
   )

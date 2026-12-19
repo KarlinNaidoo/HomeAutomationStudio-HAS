@@ -69,3 +69,18 @@ async def test_energy_daily_buckets_by_local_day(client):
     assert [d["date"] for d in r] == [(now.date() - timedelta(days=i)).isoformat() for i in (2, 1, 0)]
     assert [d["kwh"] for d in r] == [0.0, 2.0, 0.5]
     assert (await client.get("/energy/x/daily", params={"tz": "Mars/Base"})).status_code == 400
+
+
+async def test_energy_survives_counter_reset(client):
+    now = datetime.now(timezone.utc)
+    # 100 -> 102 (+2), reset to 0, 0 -> 1.5 (+1.5)
+    for i, total in enumerate([100.0, 102.0, 0.0, 1.5]):
+        feed(client, {"type": "state_changed", "deviceId": "tasmota:plug", "changes": {"energy_total:measurement": total},
+                      "timestamp": (now - timedelta(minutes=40 - i * 10)).isoformat()})
+    assert (await client.get("/energy/tasmota:plug")).json()["kwh"] == 3.5
+    days = (await client.get("/energy/tasmota:plug/daily", params={"days": 2, "tz": "UTC"})).json()["days"]
+    assert sum(d["kwh"] for d in days) == 3.5
+
+
+async def test_energy_hours_is_bounded(client):
+    assert (await client.get("/energy/x", params={"hours": 24 * 367})).status_code == 422

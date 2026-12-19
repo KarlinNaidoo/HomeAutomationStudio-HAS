@@ -37,6 +37,13 @@ class Store(Protocol):
     async def close(self) -> None: ...
 
 
+def consumed(values: Sequence[float]) -> float:
+    """Energy used according to a cumulative counter: the sum of positive steps. A step down means the
+    device's counter was reset (power loss, firmware update), so it adds nothing instead of cancelling
+    out everything counted before it."""
+    return sum(max(b - a, 0.0) for a, b in zip(values, values[1:]))
+
+
 def _day_keys(days: int, tz: str) -> list[str]:
     from datetime import datetime, timedelta
     from zoneinfo import ZoneInfo
@@ -69,7 +76,7 @@ class MemoryStore:
 
     async def energy_kwh(self, device_id: str, capability: str, since: datetime) -> float | None:
         pts = [r.value_num for r in self._series.get((device_id, capability), []) if r.time >= since and r.value_num is not None]
-        return (max(pts) - min(pts)) if pts else None
+        return consumed(pts) if pts else None
 
     async def energy_daily(self, device_id: str, capability: str, days: int, tz: str) -> list[dict]:
         from zoneinfo import ZoneInfo
@@ -79,7 +86,7 @@ class MemoryStore:
         for r in self._series.get((device_id, capability), []):
             if r.value_num is not None:
                 per_day[r.time.astimezone(zone).date().isoformat()].append(r.value_num)
-        return [{"date": d, "kwh": round(max(per_day[d]) - min(per_day[d]), 4) if per_day.get(d) else 0.0} for d in _day_keys(days, tz)]
+        return [{"date": d, "kwh": round(consumed(per_day[d]), 4) if per_day.get(d) else 0.0} for d in _day_keys(days, tz)]
 
     async def close(self) -> None:
         return None
@@ -130,8 +137,13 @@ class TimescaleStore:
 
     async def energy_kwh(self, device_id: str, capability: str, since: datetime) -> float | None:
         async with self._pool.acquire() as con:
+            # Sum of positive steps between consecutive readings, so a counter reset is not a negative jump.
             v = await con.fetchval(
-                "SELECT max(value_num) - min(value_num) FROM state_history WHERE device_id=$1 AND capability=$2 AND time >= $3",
+                """SELECT CASE WHEN count(*) = 0 THEN NULL ELSE coalesce(sum(greatest(delta, 0)), 0) END FROM (
+                       SELECT value_num - lag(value_num) OVER (ORDER BY time) AS delta
+                       FROM state_history
+                       WHERE device_id=$1 AND capability=$2 AND time >= $3 AND value_num IS NOT NULL
+                   ) s""",
                 device_id, capability, since,
             )
             return float(v) if v is not None else None
@@ -139,10 +151,15 @@ class TimescaleStore:
     async def energy_daily(self, device_id: str, capability: str, days: int, tz: str) -> list[dict]:
         async with self._pool.acquire() as con:
             recs = await con.fetch(
-                """SELECT to_char(time_bucket('1 day', time, $4) AT TIME ZONE $4, 'YYYY-MM-DD') AS d, max(value_num) - min(value_num) AS kwh
-                   FROM state_history
-                   WHERE device_id = $1 AND capability = $2 AND time >= now() - make_interval(days => $3)
-                   GROUP BY 1""",
+                """SELECT d, sum(greatest(delta, 0)) AS kwh FROM (
+                       SELECT to_char(time AT TIME ZONE $4, 'YYYY-MM-DD') AS d,
+                              value_num - lag(value_num) OVER (
+                                  PARTITION BY to_char(time AT TIME ZONE $4, 'YYYY-MM-DD') ORDER BY time) AS delta
+                       FROM state_history
+                       WHERE device_id = $1 AND capability = $2 AND value_num IS NOT NULL
+                         AND time >= now() - make_interval(days => $3)
+                   ) s
+                   GROUP BY d""",
                 device_id, capability, days + 1, tz,
             )
         by_day = {r["d"]: float(r["kwh"] or 0) for r in recs}

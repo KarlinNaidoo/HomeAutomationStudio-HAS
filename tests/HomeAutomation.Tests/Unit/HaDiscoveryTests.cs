@@ -1,5 +1,6 @@
 using HomeAutomation.Adapters.Mqtt;
 using HomeAutomation.Core.Model;
+using HomeAutomation.Tests.Infrastructure;
 
 namespace HomeAutomation.Tests.Unit;
 
@@ -88,5 +89,45 @@ public class HaDiscoveryTests
         Assert.Equal(22.5, MqttDiscoveryAdapter.ParseState(e, "22.5")["t:measurement"]);
         Assert.Empty(MqttDiscoveryAdapter.ParseState(e, "nan"));
         Assert.Empty(MqttDiscoveryAdapter.ParseState(e, "unavailable"));
+    }
+
+    [Theory]
+    [InlineData("\"stat_t\":\"led/sw/state\"", true)]
+    [InlineData("\"stat_t\":\"#\"", false)]
+    [InlineData("\"stat_t\":\"led/+/state\"", false)]
+    [InlineData("\"cmd_t\":\"led//command\"", false)]
+    [InlineData("\"avty\":[{\"t\":\"led/#\"}]", false)]
+    public void Wildcard_topics_in_discovery_are_rejected(string field, bool accepted)
+    {
+        var cfg = $$$"""{"name":"Sw","uniq_id":"sw1",{{{field}}},"dev":{"ids":"d1"}}""";
+        Assert.Equal(accepted, HaDiscovery.Parse("homeassistant", "homeassistant/switch/d1/sw/config", cfg) is not null);
+    }
+
+    [Fact]
+    public async Task Device_without_availability_goes_offline_when_silent_and_back_on_next_message()
+    {
+        var time = new ManualTime(DateTimeOffset.Parse("2026-12-19T10:00:00Z"));
+        var mqtt = new FakeMqtt();
+        var ctx = new RecordingContext();
+        var adapter = new MqttDiscoveryAdapter(mqtt, staleAfter: TimeSpan.FromMinutes(10), time: time);
+        await adapter.StartAsync(ctx, CancellationToken.None);
+        await mqtt.DeliverAsync("homeassistant/sensor/n1/temp/config",
+            """{"name":"T","uniq_id":"n1t","stat_t":"n1/temp","dev":{"ids":"n1"}}""");
+        await mqtt.DeliverAsync("homeassistant/sensor/n2/temp/config",
+            """{"name":"T","uniq_id":"n2t","stat_t":"n2/temp","avty_t":"n2/status","dev":{"ids":"n2"}}""");
+        await mqtt.DeliverAsync("n1/temp", "21.5");
+
+        time.Advance(TimeSpan.FromMinutes(9));
+        await adapter.CheckStaleAsync();
+        Assert.Empty(ctx.Availability);
+
+        time.Advance(TimeSpan.FromMinutes(2));
+        await adapter.CheckStaleAsync();
+        await adapter.CheckStaleAsync();      // reported once, not on every check
+        Assert.Equal([("mqtt:n1", false)], ctx.Availability);   // n2 has an availability topic: left alone
+
+        await mqtt.DeliverAsync("n1/temp", "21.7");
+        Assert.Equal(("mqtt:n1", true), ctx.Availability.Last());
+        await adapter.DisposeAsync();
     }
 }

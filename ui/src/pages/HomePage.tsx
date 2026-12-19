@@ -47,7 +47,9 @@ export function HomePage({ home, status, onOpen, onCommand }: Props) {
   const unplaced = inHome.filter((d) => !roomOf(d))
   const placeable = unplaced.filter((d) => suggestRoom(home, d.descriptor.id))
 
-  const online = visible.filter((d) => d.online).length
+  // Count every device the hub knows (same as the Network page), not just the ones shown here.
+  const all = Object.values(home.devices)
+  const online = all.filter((d) => d.online).length
   const powerW = powerOf(visible)
   const meterIds = visible.filter((d) => d.descriptor.capabilities.some((c) => c.id === 'energy_power:measurement')).map((d) => d.descriptor.id)
   const indoorDevices = inHome.filter((d) => !isOutdoor(rooms.find((r) => r.id === roomOf(d))))
@@ -77,8 +79,8 @@ export function HomePage({ home, status, onOpen, onCommand }: Props) {
           </div>
           <div className="pills" aria-label="House status">
             <span className={`pill ${status === 'live' ? 'ok' : 'warn'}`}>{status === 'live' ? 'Live' : status === 'connecting' ? 'Connecting' : 'Reconnecting'}</span>
-            <span className={`pill ${online === visible.length ? 'ok' : 'warn'}`}>
-              {online}/{visible.length} online
+            <span className={`pill ${online === all.length ? 'ok' : 'warn'}`} title="Devices online (see the Network page)">
+              {online} of {all.length} online
             </span>
             {energy?.historyAvailable && <span className="pill ok">History recording</span>}
             <span className="pill">

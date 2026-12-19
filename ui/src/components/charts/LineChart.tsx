@@ -49,7 +49,7 @@ export function LineChart({ points, label, formatValue, height = 200, step, yDom
     })
     const area = `${d}V${y(y0)}H${x(points[0].t)}Z`
     const xTicks = timeTicks(t0, t1, Math.max(2, Math.floor(iw / 90)))
-    return { x, y, d, area, ticks, xTicks, y0, iw, ih }
+    return { x, y, d, area, ticks, xTicks, y0, iw, ih, span: t1 - t0 }
   }, [points, width, height, step, yDomain])
 
   if (!model) {
@@ -91,7 +91,7 @@ export function LineChart({ points, label, formatValue, height = 200, step, yDom
         ))}
         {model.xTicks.map((t) => (
           <text key={t} className="tick" x={model.x(t)} y={height - 6} textAnchor="middle">
-            {new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+            {tickLabel(t, model.span)}
           </text>
         ))}
         <path d={model.area} fill={color} opacity={0.1} />
@@ -122,7 +122,7 @@ export function LineChart({ points, label, formatValue, height = 200, step, yDom
           <strong>{formatValue(hp.v)}</strong>
           <span>
             <i className="key" style={{ background: color }} />
-            {label} · {new Date(hp.t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+            {label} · {tooltipTime(hp.t, model.span)}
           </span>
         </div>
       )}
@@ -130,11 +130,34 @@ export function LineChart({ points, label, formatValue, height = 200, step, yDom
   )
 }
 
-function timeTicks(t0: number, t1: number, count: number): number[] {
+const HOUR = 3_600_000
+
+/** Ticks on round local times (whole hours, local midnight), not UTC multiples. */
+export function timeTicks(t0: number, t1: number, count: number): number[] {
   const span = t1 - t0
-  const steps = [5, 10, 15, 30, 60, 120, 180, 360, 720, 1440].map((m) => m * 60_000)
+  const steps = [5, 10, 15, 30, 60, 120, 180, 360, 720, 1440, 2880].map((m) => m * 60_000)
   const step = steps.find((s) => span / s <= count) ?? steps[steps.length - 1]
+  const offset = -new Date(t0).getTimezoneOffset() * 60_000
   const ticks: number[] = []
-  for (let t = Math.ceil(t0 / step) * step; t <= t1; t += step) ticks.push(t)
+  for (let t = Math.ceil((t0 + offset) / step) * step - offset; t <= t1; t += step) ticks.push(t)
   return ticks
+}
+
+const isMidnight = (t: number) => {
+  const d = new Date(t)
+  return d.getHours() === 0 && d.getMinutes() === 0
+}
+
+/** Times for short ranges; a day ("Thu 18") at midnight once the range spans a day; dates only beyond ~1.5 days. */
+export function tickLabel(t: number, span: number): string {
+  const d = new Date(t)
+  if (span > 36 * HOUR) return d.toLocaleDateString([], { weekday: 'short', day: 'numeric' })
+  if (span > 12 * HOUR && isMidnight(t)) return d.toLocaleDateString([], { weekday: 'short', day: 'numeric' })
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+}
+
+function tooltipTime(t: number, span: number): string {
+  const d = new Date(t)
+  const time = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+  return span > 12 * HOUR ? `${d.toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' })} ${time}` : time
 }

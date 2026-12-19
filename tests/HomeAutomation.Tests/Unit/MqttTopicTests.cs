@@ -28,4 +28,58 @@ public class MqttTopicTests
         Assert.Equal(["t/5"], t.Since(4).Select(e => e.Topic));
         Assert.Empty(t.Since(5));
     }
+
+    [Theory]
+    [InlineData("a/b/c", true)]
+    [InlineData("zigbee2mqtt/plug/set", true)]
+    [InlineData("#", false)]
+    [InlineData("a/+/c", false)]
+    [InlineData("a/b#", false)]
+    [InlineData("a//c", false)]
+    [InlineData("/a", false)]
+    [InlineData("a/", false)]
+    [InlineData("", false)]
+    public void Concrete_topics_are_validated(string topic, bool valid) => Assert.Equal(valid, MqttTopic.IsValidTopic(topic));
+
+    [Fact]
+    public async Task Refused_subscription_is_retried_after_connect()
+    {
+        await using var broker = await Infrastructure.TestBroker.StartAsync();
+        var refuse = true;
+        broker.RejectSubscription = f => refuse && f == "test/flaky";
+        await using var mqtt = new MqttConnection(new MqttConnectionOptions
+        {
+            Host = "127.0.0.1", Port = broker.Port, ClientId = "t-" + Guid.NewGuid().ToString("N")[..6],
+            SubscribeRetryDelay = TimeSpan.FromMilliseconds(100),
+        });
+        var received = 0;
+        await mqtt.SubscribeAsync("test/flaky", _ => { Interlocked.Increment(ref received); return Task.CompletedTask; });
+        await mqtt.StartAsync(TimeSpan.FromSeconds(5));
+        await mqtt.PublishAsync("test/flaky", "1");
+        await Task.Delay(200);
+        Assert.Equal(0, Volatile.Read(ref received));   // broker refused it
+
+        refuse = false;
+        await Infrastructure.Wait.UntilAsync(async () =>
+        {
+            await mqtt.PublishAsync("test/flaky", "2");
+            return Volatile.Read(ref received) > 0;
+        }, TimeSpan.FromSeconds(5), "subscription retried");
+    }
+
+    [Fact]
+    public async Task Disposing_the_last_handler_drops_the_subscription()
+    {
+        await using var broker = await Infrastructure.TestBroker.StartAsync();
+        await using var mqtt = new MqttConnection(new MqttConnectionOptions { Host = "127.0.0.1", Port = broker.Port, ClientId = "t-" + Guid.NewGuid().ToString("N")[..6] });
+        await mqtt.StartAsync(TimeSpan.FromSeconds(5));
+        var a = await mqtt.SubscribeAsync("x/y", _ => Task.CompletedTask);
+        var b = await mqtt.SubscribeAsync("x/y", _ => Task.CompletedTask);
+        Assert.Equal(2, mqtt.HandlerCount);
+        a.Dispose();
+        a.Dispose();
+        Assert.Equal(1, mqtt.HandlerCount);
+        b.Dispose();
+        Assert.Equal(0, mqtt.HandlerCount);
+    }
 }

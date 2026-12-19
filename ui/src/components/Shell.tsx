@@ -1,18 +1,22 @@
-import type { ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import { Icon } from '../lib/icons'
 import type { LinkStatus } from '../lib/useHome'
+import { Portal } from './Portal'
 
 export type Page = 'home' | 'devices' | 'energy' | 'network' | 'automations' | 'activity' | 'settings'
 
-const NAV: { page: Page; label: string; icon: string }[] = [
-  { page: 'home', label: 'Home', icon: 'home' },
-  { page: 'devices', label: 'Devices', icon: 'grid' },
-  { page: 'energy', label: 'Energy', icon: 'bolt' },
+const NAV: { page: Page; label: string; icon: string; primary?: boolean }[] = [
+  { page: 'home', label: 'Home', icon: 'home', primary: true },
+  { page: 'devices', label: 'Devices', icon: 'grid', primary: true },
+  { page: 'energy', label: 'Energy', icon: 'bolt', primary: true },
   { page: 'network', label: 'Network', icon: 'wifi' },
-  { page: 'automations', label: 'Automations', icon: 'flow' },
+  { page: 'automations', label: 'Automations', icon: 'flow', primary: true },
   { page: 'activity', label: 'Activity', icon: 'activity' },
   { page: 'settings', label: 'Settings', icon: 'settings' },
 ]
+
+/** Pages that live behind "More" in the phone's bottom bar (which has room for five items). */
+const MORE = NAV.filter((n) => !n.primary)
 
 export function Shell({
   page,
@@ -33,6 +37,19 @@ export function Shell({
   badge?: Partial<Record<Page, number>>
   children: ReactNode
 }) {
+  const [moreOpen, setMoreOpen] = useState(false)
+  const inMore = MORE.some((n) => n.page === page)
+  useEffect(() => {
+    if (!moreOpen) return
+    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && setMoreOpen(false)
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [moreOpen])
+  const go = (p: Page) => {
+    setMoreOpen(false)
+    onNavigate(p)
+  }
+
   return (
     <div className="shell">
       <div className="aurora" aria-hidden="true" />
@@ -45,14 +62,26 @@ export function Shell({
         </div>
         <ul>
           {NAV.map((n) => (
-            <li key={n.page}>
-              <button type="button" className={`nav-item${page === n.page ? ' current' : ''}`} aria-current={page === n.page ? 'page' : undefined} onClick={() => onNavigate(n.page)}>
+            <li key={n.page} className={n.primary ? undefined : 'nav-secondary'}>
+              <button type="button" className={`nav-item${page === n.page ? ' current' : ''}`} aria-current={page === n.page ? 'page' : undefined} onClick={() => go(n.page)}>
                 <Icon name={n.icon} />
                 <span className="nav-label">{n.label}</span>
                 {badge?.[n.page] ? <span className="badge-count">{badge[n.page]}</span> : null}
               </button>
             </li>
           ))}
+          <li className="nav-more">
+            <button
+              type="button"
+              className={`nav-item${inMore ? ' current' : ''}`}
+              aria-haspopup="dialog"
+              aria-expanded={moreOpen}
+              onClick={() => setMoreOpen((o) => !o)}
+            >
+              <Icon name="more" />
+              <span className="nav-label">More</span>
+            </button>
+          </li>
         </ul>
         <div className="sidebar-foot">
           <span className={`link-status ${status}`} role="status" aria-label="Connection">
@@ -65,6 +94,36 @@ export function Shell({
         </div>
       </nav>
       <main className="content">{children}</main>
+      {moreOpen && (
+        <Portal>
+          <div className="sheet-backdrop" onClick={() => setMoreOpen(false)}>
+            <div className="sheet glass" role="dialog" aria-modal="true" aria-label="More pages" onClick={(e) => e.stopPropagation()}>
+              <ul>
+                {MORE.map((n) => (
+                  <li key={n.page}>
+                    <button type="button" className={`sheet-item${page === n.page ? ' current' : ''}`} aria-current={page === n.page ? 'page' : undefined} onClick={() => go(n.page)}>
+                      <Icon name={n.icon} />
+                      {n.label}
+                    </button>
+                  </li>
+                ))}
+                <li>
+                  <button type="button" className="sheet-item" onClick={onToggleTheme}>
+                    <Icon name={theme === 'dark' ? 'sun' : 'moon'} />
+                    {theme === 'dark' ? 'Light theme' : 'Dark theme'}
+                  </button>
+                </li>
+              </ul>
+              <p className="sheet-status muted">
+                <span className={`link-status ${status}`}>
+                  <i className="dot" />
+                </span>{' '}
+                {status === 'live' ? 'Connected to the hub' : status === 'connecting' ? 'Connecting…' : 'Reconnecting…'}
+              </p>
+            </div>
+          </div>
+        </Portal>
+      )}
     </div>
   )
 }

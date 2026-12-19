@@ -17,14 +17,27 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
   if (!res.ok) {
     let message = `${res.status} ${res.statusText}`
     try {
-      const body = await res.json()
-      message = body.error ?? message
+      message = errorMessage(await res.json()) ?? message
     } catch {
       /* not JSON */
     }
     throw new ApiError(message, res.status)
   }
   return res.status === 204 ? (undefined as T) : ((await res.json()) as T)
+}
+
+/** Reads `{ error }`, or ASP.NET problem details (`detail`, `title`, `errors`), from an error body. */
+export function errorMessage(body: unknown): string | undefined {
+  if (!body || typeof body !== 'object') return typeof body === 'string' && body ? body : undefined
+  const b = body as { error?: unknown; detail?: unknown; title?: unknown; errors?: unknown }
+  if (typeof b.error === 'string' && b.error) return b.error
+  if (typeof b.detail === 'string' && b.detail) return b.detail
+  if (b.errors && typeof b.errors === 'object') {
+    const first = Object.values(b.errors as Record<string, unknown>).flat()[0]
+    if (typeof first === 'string') return first
+  }
+  if (typeof b.title === 'string' && b.title) return b.title
+  return undefined
 }
 
 const enc = encodeURIComponent
@@ -42,6 +55,8 @@ export const api = {
   deleteRoom: (id: string) => call<void>(`/api/rooms/${enc(id)}`, { method: 'DELETE' }),
   updateDevice: (id: string, patch: Partial<Omit<DeviceMeta, 'componentNames'>> & { componentNames?: Record<string, string> }) =>
     call<DeviceMeta>(`/api/devices/${enc(id)}`, { method: 'PATCH', body: JSON.stringify(patch) }),
+  /** Forgets a device the hub knows about (204; 404 if it is already gone). */
+  deleteDevice: (id: string) => call<void>(`/api/devices/${enc(id)}`, { method: 'DELETE' }),
   history: (deviceId: string, capabilityId: string, hours: number, bucket?: number) =>
     call<{ points: HistoryPoint[] }>(
       `/api/history/${enc(deviceId)}/${enc(capabilityId)}?hours=${hours}${bucket ? `&bucket=${bucket}` : ''}`,

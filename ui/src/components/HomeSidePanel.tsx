@@ -1,7 +1,7 @@
-import { componentLabel, deviceIcon, deviceSummary, formatValue, primaryToggle, readingCapabilities, wifiSignal } from '../lib/devices'
-import { formatMoney, formatNumber, formatPower } from '../lib/format'
+import { componentLabel, deviceIcon, deviceSummary, formatValue, isAirTemperature, primaryToggle, readingCapabilities, wifiSignal } from '../lib/devices'
+import { formatDecimal, formatMoney, formatNumber, formatPower } from '../lib/format'
 import type { HomeState } from '../lib/homeState'
-import { displayName, effectiveValue, isPending } from '../lib/homeState'
+import { activityText, displayName, effectiveValue, isPending } from '../lib/homeState'
 import { Icon } from '../lib/icons'
 import type { Climate } from '../lib/rooms'
 import { useHistory } from '../lib/useHistory'
@@ -25,7 +25,7 @@ function Kpi({ label, value, icon }: { label: string; value: string; icon: strin
   )
 }
 
-const deg = (v?: number) => (v === undefined ? '–' : `${v.toFixed(1)} °C`)
+const deg = (v?: number) => (v === undefined ? '–' : `${formatDecimal(v, 1, 1)} °C`)
 const pct = (v?: number) => (v === undefined ? '–' : `${Math.round(v)} %`)
 
 /** Right-hand panel when no room is selected: the whole house at a glance. */
@@ -66,7 +66,7 @@ export function HouseOverview({
         ) : meterIds.length === 0 ? (
           <p className="muted">Add a plug or switch with power metering to see usage here.</p>
         ) : (
-          <LineChart points={power.points} label="Power" formatValue={formatPower} height={150} />
+          <LineChart points={power.points} label="Power" formatValue={formatPower} height={150} step />
         )}
       </section>
       <section className="side-section">
@@ -78,10 +78,10 @@ export function HouseOverview({
               <Icon name={activityIcon[a.kind]} size={14} />
               {a.deviceId ? (
                 <button type="button" className="link-btn" onClick={() => onOpen(a.deviceId!)}>
-                  {a.text}
+                  {activityText(home, a)}
                 </button>
               ) : (
-                <span>{a.text}</span>
+                <span>{activityText(home, a)}</span>
               )}
               <time className="muted">{new Date(a.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</time>
             </li>
@@ -94,7 +94,7 @@ export function HouseOverview({
 
 function findSensor(devices: DeviceSnapshot[], deviceClass: string) {
   for (const d of devices) {
-    const c = d.descriptor.capabilities.find((x) => x.kind === 'measurement' && x.deviceClass === deviceClass)
+    const c = d.descriptor.capabilities.find((x) => x.kind === 'measurement' && x.deviceClass === deviceClass && (deviceClass !== 'temperature' || isAirTemperature(d, x)))
     if (c) return { device: d, capability: c }
   }
   return undefined

@@ -45,7 +45,7 @@ export type HomeEvent =
   | { type: 'device_removed'; deviceId: string; timestamp: string }
   | { type: 'state_changed'; deviceId: string; changes: Record<string, StateValue>; timestamp: string }
   | { type: 'availability_changed'; deviceId: string; online: boolean; timestamp: string }
-  | { type: 'command_issued'; command: { deviceId: string; capabilityId: string }; result: { success: boolean; error?: string }; source: string; timestamp: string }
+  | { type: 'command_issued'; command: { deviceId: string; capabilityId: string; value?: StateValue }; result: { success: boolean; error?: string }; source: string; timestamp: string }
   | { type: 'automation_triggered'; automationId: string; triggerDeviceId: string; timestamp: string }
   | { type: 'home_config_changed'; timestamp: string }
 

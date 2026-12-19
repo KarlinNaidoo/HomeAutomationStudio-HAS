@@ -22,7 +22,7 @@ public sealed class EngineHostedService(
 
         // Register adapters before connecting so their subscriptions are made in the first session.
         if (o.EnableMqttDiscoveryAdapter)
-            await engine.AddAdapterAsync(new MqttDiscoveryAdapter(mqtt, o.Mqtt.DiscoveryPrefix), cancellationToken);
+            await engine.AddAdapterAsync(new MqttDiscoveryAdapter(mqtt, o.Mqtt.DiscoveryPrefix, o.MqttStaleAfter), cancellationToken);
         if (o.EnableTasmotaAdapter)
             await engine.AddAdapterAsync(new TasmotaAdapter(mqtt), cancellationToken);
 

@@ -124,6 +124,69 @@ public sealed class GatewayApiTests : IAsyncLifetime
         Assert.Equal(HttpStatusCode.NotFound, (await _http.DeleteAsync("/api/automations/hot-geyser")).StatusCode);
     }
 
+    [Fact]
+    public async Task WebSocket_rejects_foreign_origins_and_api_sends_no_wildcard_cors()
+    {
+        var evil = _factory.Server.CreateWebSocketClient();
+        evil.ConfigureRequest = r => r.Headers.Origin = "http://evil.example";
+        await Assert.ThrowsAnyAsync<Exception>(() => evil.ConnectAsync(new Uri(_factory.Server.BaseAddress, "ws"), CancellationToken.None));
+
+        var same = _factory.Server.CreateWebSocketClient();
+        same.ConfigureRequest = r => r.Headers.Origin = "http://localhost";
+        using var socket = await same.ConnectAsync(new Uri(_factory.Server.BaseAddress, "ws"), CancellationToken.None);
+        Assert.Equal("snapshot", (await ReceiveJson(socket)).GetProperty("type").GetString());
+
+        var req = new HttpRequestMessage(HttpMethod.Get, "/api/devices");
+        req.Headers.Add("Origin", "http://evil.example");
+        var res = await _http.SendAsync(req);
+        Assert.False(res.Headers.Contains("Access-Control-Allow-Origin"));
+    }
+
+    [Fact]
+    public async Task Automations_with_unknown_ids_or_bad_timing_are_rejected()
+    {
+        object Rule(string triggerDevice = "mqtt:c6c6c6000001", int delayMs = 0, object? trigger = null) => new
+        {
+            id = "r1",
+            trigger = trigger ?? new { deviceId = triggerDevice, capabilityId = "temperature:measurement", above = 30 },
+            actions = new[] { new { deviceId = "tasmota:DC4F22D4E5F6", capabilityId = "relay:on_off", value = false, delayMs } },
+        };
+        var res = await _http.PutAsJsonAsync("/api/automations/r1", Rule(triggerDevice: "mqtt:nope"));
+        Assert.Equal(HttpStatusCode.BadRequest, res.StatusCode);
+        Assert.Contains("unknown device", await res.Content.ReadAsStringAsync());
+        Assert.Equal(HttpStatusCode.BadRequest, (await _http.PutAsJsonAsync("/api/automations/r1", Rule(delayMs: -5))).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await _http.PutAsJsonAsync("/api/automations/r1",
+            Rule(trigger: new { deviceId = "mqtt:c6c6c6000001", capabilityId = "temperature:measurement" }))).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await _http.PutAsJsonAsync("/api/automations/r1", Rule())).StatusCode);
+        await _http.DeleteAsync("/api/automations/r1");
+    }
+
+    [Fact]
+    public async Task Forgetting_a_device_removes_it_and_notifies_clients()
+    {
+        const string id = "tasmota:DC4F22A1B2C3";
+        await _http.PatchAsJsonAsync($"/api/devices/{id}", new { name = "Kettle", roomId = "kitchen", adopted = true });
+        var ws = _factory.Server.CreateWebSocketClient();
+        using var socket = await ws.ConnectAsync(new Uri(_factory.Server.BaseAddress, "ws"), CancellationToken.None);
+        await ReceiveJson(socket); // snapshot
+
+        Assert.Equal(HttpStatusCode.NoContent, (await _http.DeleteAsync($"/api/devices/{id}")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await _http.GetAsync($"/api/devices/{id}")).StatusCode);
+        var home = await _http.GetFromJsonAsync<JsonElement>("/api/home");
+        Assert.False(home.GetProperty("devices").TryGetProperty(id, out _));
+        while (true)
+        {
+            var evt = await ReceiveJson(socket);
+            if (evt.GetProperty("type").GetString() == "device_removed")
+            {
+                Assert.Equal(id, evt.GetProperty("deviceId").GetString());
+                break;
+            }
+        }
+        Assert.Equal(HttpStatusCode.NotFound, (await _http.DeleteAsync($"/api/devices/{id}")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await _http.DeleteAsync("/api/devices/nope:1")).StatusCode);
+    }
+
     private static async Task<JsonElement> ReceiveJson(WebSocket socket)
     {
         var buffer = new byte[256 * 1024];

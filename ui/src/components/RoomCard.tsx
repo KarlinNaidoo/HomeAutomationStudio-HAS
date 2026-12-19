@@ -1,5 +1,5 @@
 import { chipReading, deviceIcon, glowColor, primaryToggle } from '../lib/devices'
-import { formatPower } from '../lib/format'
+import { formatDecimal, formatPower, plural } from '../lib/format'
 import type { HomeState } from '../lib/homeState'
 import { displayName, effectiveValue, isPending } from '../lib/homeState'
 import { Icon } from '../lib/icons'
@@ -28,13 +28,13 @@ export function RoomCard({ home, name, icon, devices, selected, outdoor, footerA
   const power = powerOf(devices)
   const big = devices.length >= 4
   const climateText = [
-    climate.temperature !== undefined ? `${climate.temperature.toFixed(1)}°` : null,
+    climate.temperature !== undefined ? `${formatDecimal(climate.temperature, 1, 1)}°` : null,
     climate.humidity !== undefined ? `${Math.round(climate.humidity)}%` : null,
   ]
     .filter(Boolean)
     .join(' · ')
   const summary = [
-    devices.length === 0 ? 'No devices yet' : on > 0 ? `${on} on` : primaryCount(devices) > 0 ? 'All off' : `${devices.length} device${devices.length === 1 ? '' : 's'}`,
+    devices.length === 0 ? 'No devices yet' : on > 0 ? `${on} on` : primaryCount(devices) > 0 ? 'All off' : plural(devices.length, 'device'),
     power > 0 ? formatPower(power) : null,
   ]
     .filter(Boolean)

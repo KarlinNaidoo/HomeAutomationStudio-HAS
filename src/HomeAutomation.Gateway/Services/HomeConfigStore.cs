@@ -1,5 +1,7 @@
 using System.Text.Json;
+using HomeAutomation.Core.Automation;
 using HomeAutomation.Core.Events;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace HomeAutomation.Gateway.Services;
 
@@ -57,20 +59,26 @@ public sealed class HomeConfigStore
     private readonly SemaphoreSlim _gate = new(1, 1);
     private volatile HomeConfig _config;
 
-    public HomeConfigStore(string path, IEventBus bus)
+    public HomeConfigStore(string path, IEventBus bus, ILogger<HomeConfigStore>? logger = null)
     {
         _path = path;
         _bus = bus;
-        _config = Load(path);
+        _config = Load(path, logger ?? (ILogger)NullLogger<HomeConfigStore>.Instance);
     }
 
     public HomeConfig Current => _config;
 
-    private static HomeConfig Load(string path)
+    private static HomeConfig Load(string path, ILogger logger)
     {
         if (!File.Exists(path)) return HomeConfig.Default();
         try { return JsonSerializer.Deserialize<HomeConfig>(File.ReadAllText(path), Options) ?? HomeConfig.Default(); }
-        catch (JsonException) { return HomeConfig.Default(); }
+        catch (JsonException ex)
+        {
+            // Never silently overwrite the user's rooms and names: keep the unreadable file for recovery.
+            var aside = JsonAutomationStore.MoveAside(path);
+            logger.LogError(ex, "Home config {Path} is unreadable; kept it as {Aside} and started with defaults", path, aside);
+            return HomeConfig.Default();
+        }
     }
 
     public async Task<HomeConfig> UpdateAsync(Func<HomeConfig, HomeConfig> change, CancellationToken ct = default)
@@ -81,7 +89,11 @@ public sealed class HomeConfigStore
             var next = change(_config);
             Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(_path))!);
             var tmp = _path + ".tmp";
-            await File.WriteAllTextAsync(tmp, JsonSerializer.Serialize(next, Options), ct);
+            await using (var stream = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                await JsonSerializer.SerializeAsync(stream, next, Options, CancellationToken.None);
+                stream.Flush(flushToDisk: true); // data on disk before the rename, or a power cut can leave an empty file
+            }
             File.Move(tmp, _path, overwrite: true);
             _config = next;
         }

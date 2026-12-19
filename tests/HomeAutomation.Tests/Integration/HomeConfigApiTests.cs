@@ -113,6 +113,20 @@ public sealed class HomeConfigApiTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Settings_are_partial_and_validated()
+    {
+        var res = await _http.PutAsJsonAsync("/api/home/settings", new { homeName = "Beach House", tariffPerKwh = 2.5, currency = "ZAR", timeZone = "Africa/Johannesburg" });
+        Assert.Equal(HttpStatusCode.OK, res.StatusCode);
+        res = await _http.PutAsJsonAsync("/api/home/settings", new { tariffPerKwh = 3.1 });
+        var s = await res.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal("Beach House", s.GetProperty("homeName").GetString());   // missing fields keep their value
+        Assert.Equal(3.1, s.GetProperty("tariffPerKwh").GetDouble());
+        Assert.Equal(HttpStatusCode.BadRequest, (await _http.PutAsJsonAsync("/api/home/settings", new { timeZone = "Mars/Olympus" })).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await _http.PutAsJsonAsync("/api/home/settings", new { homeName = "  " })).StatusCode);
+        Assert.Equal("Beach House", (await _http.GetFromJsonAsync<JsonElement>("/api/home")).GetProperty("settings").GetProperty("homeName").GetString());
+    }
+
+    [Fact]
     public async Task History_is_proxied_from_analytics()
     {
         var res = await _http.GetFromJsonAsync<JsonElement>("/api/history/tasmota:DC4F22D4E5F6/energy_power:measurement?hours=6");

@@ -1,7 +1,7 @@
 import { formatNumber, formatPower } from './format'
 import type { HomeState } from './homeState'
-import { effectiveValue, prettify } from './homeState'
-import type { Capability, DeviceSnapshot, StateValue } from './types'
+import { displayName, effectiveValue, prettify } from './homeState'
+import type { Capability, DeviceDescriptor, DeviceSnapshot, StateValue } from './types'
 
 export type DeviceKind = 'light' | 'strip' | 'plug' | 'sensor' | 'motion' | 'meter' | 'switch'
 
@@ -36,12 +36,79 @@ export function primaryToggle(d: DeviceSnapshot): Capability | undefined {
   return d.descriptor.capabilities.find((c) => c.kind === 'on_off' && c.writable)
 }
 
-export function protocolLabel(adapterId: string): string {
-  return adapterId === 'tasmota' ? 'Tasmota' : adapterId === 'mqtt' ? 'ESPHome' : adapterId
+/**
+ * How the device talks to the hub. MQTT discovery is used by ESPHome but also by Zigbee2MQTT,
+ * custom firmware and others, so "ESPHome" is only claimed when the device says so.
+ */
+export function protocolLabel(d: Pick<DeviceDescriptor, 'adapterId' | 'manufacturer' | 'model' | 'firmware' | 'metadata'>): string {
+  if (d.adapterId === 'tasmota') return 'Tasmota'
+  if (d.adapterId === 'mqtt') {
+    const text = [d.manufacturer, d.model, d.firmware, ...Object.values(d.metadata ?? {})].filter(Boolean).join(' ').toLowerCase()
+    return text.includes('esphome') ? 'ESPHome' : 'MQTT'
+  }
+  return d.adapterId
+}
+
+/** Energy readings keep their group name only where it carries meaning ("Energy today"); "Energy voltage" reads as "Voltage". */
+const ENERGY_KEEP = new Set(['today', 'yesterday', 'total'])
+const ENERGY_NAMES: Record<string, string> = { factor: 'Power factor', apparent_power: 'Apparent power', reactive_power: 'Reactive power' }
+
+/** Readable label for a component id or a firmware entity name. */
+export function friendlyLabel(name: string): string {
+  const m = /^energy[ _-]+(.+)$/i.exec(name.trim())
+  if (m) {
+    const rest = m[1].toLowerCase().replace(/[ -]+/g, '_')
+    if (!ENERGY_KEEP.has(rest)) return ENERGY_NAMES[rest] ?? prettify(rest)
+  }
+  return /[_]/.test(name) || name === name.toLowerCase() ? prettify(name) : name
 }
 
 export function componentLabel(home: Pick<HomeState, 'config'>, deviceId: string, component: string, fallback?: string): string {
-  return home.config.devices[deviceId]?.componentNames?.[component] ?? fallback ?? prettify(component)
+  return home.config.devices[deviceId]?.componentNames?.[component] ?? friendlyLabel(fallback ?? component)
+}
+
+/** Temperatures of water, pipes, geysers and tanks are not room temperatures. */
+const NON_AIR = /pipe|water|geyser|tank|boiler|pool|probe/i
+
+export function isAirTemperature(d: DeviceSnapshot, c: Capability): boolean {
+  if (c.kind !== 'measurement' || c.deviceClass !== 'temperature') return false
+  const text = [c.id, c.component, d.descriptor.metadata?.[`name.${c.component}`], d.descriptor.name].filter(Boolean).join(' ')
+  return !NON_AIR.test(text)
+}
+
+const nameKey = (s: string) => s.trim().toLowerCase()
+
+/**
+ * A short tag that tells devices with the same name apart: their room, else "offline" for the stale
+ * one, else the end of their id. Undefined when the name is unique.
+ */
+export function disambiguation(home: Pick<HomeState, 'devices' | 'config'>, deviceId: string): string | undefined {
+  const me = home.devices[deviceId]
+  if (!me) return undefined
+  const key = nameKey(displayName(home, deviceId))
+  const twins = Object.values(home.devices).filter((d) => d.descriptor.id !== deviceId && nameKey(displayName(home, d.descriptor.id)) === key)
+  if (twins.length === 0) return undefined
+  const roomOf = (id: string) => {
+    const r = home.config.devices[id]?.roomId
+    return home.config.rooms.find((x) => x.id === r)?.name
+  }
+  const room = roomOf(deviceId)
+  if (room && twins.every((t) => roomOf(t.descriptor.id) !== room)) return room
+  if (!me.online && twins.some((t) => t.online)) return 'offline'
+  if (me.online && twins.every((t) => !t.online)) return room
+  return deviceId.split(':').pop()
+}
+
+/** Name plus its disambiguation tag, e.g. "Desk lamp (Office)", for option lists and headings. */
+export function labelWithTag(home: Pick<HomeState, 'devices' | 'config'>, deviceId: string): string {
+  const tag = disambiguation(home, deviceId)
+  return tag ? `${displayName(home, deviceId)} (${tag})` : displayName(home, deviceId)
+}
+
+/** Drops offline devices whose name exactly matches an online device (a replaced board, an old simulator). */
+export function withoutStaleDuplicates<T extends DeviceSnapshot>(home: Pick<HomeState, 'devices' | 'config'>, devices: T[], keep: string[] = []): T[] {
+  const onlineNames = new Set(devices.filter((d) => d.online).map((d) => nameKey(displayName(home, d.descriptor.id))))
+  return devices.filter((d) => d.online || keep.includes(d.descriptor.id) || !onlineNames.has(nameKey(displayName(home, d.descriptor.id))))
 }
 
 export function formatValue(c: Capability, v: StateValue | undefined): string {

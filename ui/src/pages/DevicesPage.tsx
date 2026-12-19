@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react'
-import { deviceIcon, deviceSummary, protocolLabel } from '../lib/devices'
-import { timeAgo } from '../lib/format'
+import { deviceIcon, deviceSummary, disambiguation, protocolLabel } from '../lib/devices'
+import { plural, timeAgo } from '../lib/format'
 import type { HomeState } from '../lib/homeState'
 import { displayName } from '../lib/homeState'
 import { Icon } from '../lib/icons'
@@ -31,7 +31,7 @@ export function DevicesPage({ home, onOpen }: { home: HomeState; onOpen: (id: st
 
   return (
     <>
-      <PageHeader title="Devices" subtitle={`${Object.keys(home.devices).length} devices discovered`} />
+      <PageHeader title="Devices" subtitle={`${plural(Object.keys(home.devices).length, 'device')} discovered`} />
       <div className="toolbar">
         <label className="search glass">
           <Icon name="search" size={18} />
@@ -54,12 +54,13 @@ export function DevicesPage({ home, onOpen }: { home: HomeState; onOpen: (id: st
           <span role="columnheader">Device</span>
           <span role="columnheader">Room</span>
           <span role="columnheader">Status</span>
-          <span role="columnheader">Protocol</span>
+          <span role="columnheader">Connects via</span>
           <span role="columnheader">Last seen</span>
         </div>
         {list.map((d) => {
           const id = d.descriptor.id
           const meta = home.config.devices[id]
+          const tag = disambiguation(home, id)
           return (
             <button type="button" className="row" role="row" key={id} onClick={() => onOpen(id)}>
               <span role="cell" className="cell-name">
@@ -67,7 +68,10 @@ export function DevicesPage({ home, onOpen }: { home: HomeState; onOpen: (id: st
                   <Icon name={deviceIcon(d, meta?.icon)} size={18} />
                 </span>
                 <span>
-                  <strong>{displayName(home, id)}</strong>
+                  <strong>
+                    {displayName(home, id)}
+                    {tag && <span className={`name-tag${tag === 'offline' ? ' offline' : ''}`}>{tag}</span>}
+                  </strong>
                   <small className="muted">{d.descriptor.model ?? id}</small>
                 </span>
               </span>
@@ -75,7 +79,7 @@ export function DevicesPage({ home, onOpen }: { home: HomeState; onOpen: (id: st
               <span role="cell">
                 <i className={`dot ${d.online ? 'up' : 'down'}`} /> {deviceSummary(home, d)}
               </span>
-              <span role="cell">{protocolLabel(d.descriptor.adapterId)}</span>
+              <span role="cell">{protocolLabel(d.descriptor)}</span>
               <span role="cell" className="muted">
                 {timeAgo(d.lastSeen)}
               </span>

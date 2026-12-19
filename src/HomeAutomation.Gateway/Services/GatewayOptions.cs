@@ -8,6 +8,13 @@ public sealed class GatewayOptions
     public string DataPath { get; set; } = "data";
     /// <summary>Base URL of the analytics service (history, energy). Empty disables history in the UI.</summary>
     public string? AnalyticsUrl { get; set; }
+    /// <summary>
+    /// Extra browser origins (e.g. "http://192.168.1.10:5173") allowed to call the API and open the live feed.
+    /// The UI served by the gateway itself is same-origin and needs nothing here.
+    /// </summary>
+    public string[] AllowedOrigins { get; set; } = [];
+    /// <summary>MQTT devices without an availability topic are marked offline after this long without a message.</summary>
+    public TimeSpan MqttStaleAfter { get; set; } = TimeSpan.FromMinutes(10);
     public bool EnableMqttDiscoveryAdapter { get; set; } = true;
     public bool EnableTasmotaAdapter { get; set; } = true;
 

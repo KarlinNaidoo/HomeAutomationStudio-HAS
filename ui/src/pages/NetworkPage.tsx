@@ -51,7 +51,7 @@ export function NetworkPage({ home, onOpen }: { home: HomeState; onOpen: (id: st
             <button key={id} type="button" className="net-row" onClick={() => onOpen(id)} aria-label={`Open ${displayName(home, id)}`}>
               <span className="net-name">
                 <strong>{displayName(home, id)}</strong>
-                <span className="muted">{protocolLabel(d.descriptor.adapterId)}{d.descriptor.model ? ` · ${d.descriptor.model}` : ''}</span>
+                <span className="muted">{protocolLabel(d.descriptor)}{d.descriptor.model ? ` · ${d.descriptor.model}` : ''}</span>
               </span>
               <span>{rooms[home.config.devices[id]?.roomId ?? ''] ?? <span className="muted">–</span>}</span>
               <span className="mono">{d.descriptor.metadata.ip ?? d.descriptor.metadata.topic ?? '–'}</span>

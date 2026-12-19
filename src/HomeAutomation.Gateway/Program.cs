@@ -29,7 +29,7 @@ builder.Services.AddSingleton<AutomationEngine>();
 builder.Services.AddSingleton(sp =>
 {
     var o = sp.GetRequiredService<IOptions<GatewayOptions>>().Value;
-    return new JsonAutomationStore(Path.Combine(o.DataPath, "automations.json"));
+    return new JsonAutomationStore(Path.Combine(o.DataPath, "automations.json"), sp.GetRequiredService<ILogger<JsonAutomationStore>>());
 });
 builder.Services.AddSingleton(sp =>
 {
@@ -43,7 +43,7 @@ builder.Services.AddSingleton(sp =>
 builder.Services.AddSingleton(sp =>
 {
     var o = sp.GetRequiredService<IOptions<GatewayOptions>>().Value;
-    return new HomeConfigStore(Path.Combine(o.DataPath, "home.json"), sp.GetRequiredService<IEventBus>());
+    return new HomeConfigStore(Path.Combine(o.DataPath, "home.json"), sp.GetRequiredService<IEventBus>(), sp.GetRequiredService<ILogger<HomeConfigStore>>());
 });
 builder.Services.AddHttpClient<AnalyticsClient>((sp, http) =>
 {
@@ -53,12 +53,16 @@ builder.Services.AddHttpClient<AnalyticsClient>((sp, http) =>
 });
 builder.Services.AddHostedService<EngineHostedService>();
 builder.Services.AddHostedService<NatsBridge>();
-builder.Services.AddCors(o => o.AddDefaultPolicy(p => p.AllowAnyOrigin().AllowAnyHeader().AllowAnyMethod()));
+// The UI is served by the gateway itself, so browsers only need same-origin access. Cross-origin access (e.g. a UI
+// hosted elsewhere) must be opted into with Gateway:AllowedOrigins; there is no wildcard.
+var allowedOrigins = builder.Configuration.GetSection("Gateway:AllowedOrigins").Get<string[]>() ?? [];
+if (allowedOrigins.Length > 0)
+    builder.Services.AddCors(o => o.AddDefaultPolicy(p => p.WithOrigins(allowedOrigins).AllowAnyHeader().AllowAnyMethod()));
 
 var app = builder.Build();
 var started = Stopwatch.StartNew();
 
-app.UseCors();
+if (allowedOrigins.Length > 0) app.UseCors();
 app.UseWebSockets(new WebSocketOptions { KeepAliveInterval = TimeSpan.FromSeconds(20) });
 app.UseDefaultFiles();
 // The page itself must never be cached, or a browser keeps showing the previous UI after an update;
@@ -111,19 +115,20 @@ api.MapPost("/devices/{id}/commands", async (string id, CommandRequest req, Home
 
 api.MapGet("/automations", (AutomationEngine automations) => automations.Rules);
 
-api.MapPut("/automations/{id}", async (string id, AutomationRule rule, AutomationEngine automations, JsonAutomationStore store, CancellationToken ct) =>
+api.MapPut("/automations/{id}", async (string id, AutomationRule rule, AutomationEngine automations, DeviceRegistry registry, JsonAutomationStore store, CancellationToken ct) =>
 {
     if (rule.Id != id) return Results.BadRequest(new { error = "id in path and body differ" });
-    if (rule.Actions.Count == 0) return Results.BadRequest(new { error = "an automation needs at least one action" });
+    if (AutomationValidation.Validate(rule, registry) is { } error) return Results.BadRequest(new { error });
     automations.Upsert(rule);
-    await store.SaveAsync(automations.Rules, ct);
+    // The snapshot is taken inside the store's lock, so concurrent saves always end with the newest rule set on disk.
+    await store.SaveAsync(() => automations.Rules, ct);
     return Results.Ok(rule);
 });
 
 api.MapDelete("/automations/{id}", async (string id, AutomationEngine automations, JsonAutomationStore store, CancellationToken ct) =>
 {
     if (!automations.Remove(id)) return Results.NotFound();
-    await store.SaveAsync(automations.Rules, ct);
+    await store.SaveAsync(() => automations.Rules, ct);
     return Results.NoContent();
 });
 
@@ -131,10 +136,25 @@ api.MapDelete("/automations/{id}", async (string id, AutomationEngine automation
 
 api.MapGet("/home", (HomeConfigStore home) => home.Current);
 
-api.MapPut("/home/settings", async (HomeSettings settings, HomeConfigStore home, CancellationToken ct) =>
+api.MapPut("/home/settings", async (HomeSettingsPatch patch, HomeConfigStore home, CancellationToken ct) =>
 {
-    if (settings.TariffPerKwh < 0 || settings.TariffPerKwh > 1000) return Results.BadRequest(new { error = "tariff out of range" });
-    return Results.Ok((await home.UpdateAsync(c => c with { Settings = settings }, ct)).Settings);
+    // Missing fields keep their current value.
+    if (patch.TariffPerKwh is < 0 or > 1000 || patch.TariffPerKwh is double.NaN) return Results.BadRequest(new { error = "tariff out of range" });
+    if (patch.HomeName is not null && string.IsNullOrWhiteSpace(patch.HomeName)) return Results.BadRequest(new { error = "the home needs a name" });
+    if (patch.Currency is not null && string.IsNullOrWhiteSpace(patch.Currency)) return Results.BadRequest(new { error = "currency must not be empty" });
+    if (patch.TimeZone is not null && !TimeZoneInfo.TryFindSystemTimeZoneById(patch.TimeZone, out _))
+        return Results.BadRequest(new { error = $"unknown time zone '{patch.TimeZone}'" });
+    var cfg = await home.UpdateAsync(c => c with
+    {
+        Settings = c.Settings with
+        {
+            HomeName = patch.HomeName?.Trim() ?? c.Settings.HomeName,
+            TariffPerKwh = patch.TariffPerKwh ?? c.Settings.TariffPerKwh,
+            Currency = patch.Currency?.Trim() ?? c.Settings.Currency,
+            TimeZone = patch.TimeZone ?? c.Settings.TimeZone,
+        },
+    }, ct);
+    return Results.Ok(cfg.Settings);
 });
 
 api.MapPut("/rooms/{id}", async (string id, RoomRequest req, HomeConfigStore home, CancellationToken ct) =>
@@ -178,6 +198,18 @@ api.MapMethods("/devices/{id}", ["PATCH"], async (string id, DeviceMetaPatch pat
     return Results.Ok(cfg.Devices[id]);
 });
 
+// Forget a device: drop it from the registry and from the home config (name, room). Clients get device_removed.
+// If the device is still online and announces itself again it comes back as a new, unadopted device.
+api.MapDelete("/devices/{id}", async (string id, DeviceRegistry registry, HomeConfigStore home, CancellationToken ct) =>
+{
+    var inConfig = home.Current.Devices.ContainsKey(id);
+    var removed = registry.Remove(id);
+    if (!removed && !inConfig) return Results.NotFound();
+    if (inConfig)
+        await home.UpdateAsync(c => c with { Devices = c.Devices.Where(kv => kv.Key != id).ToDictionary() }, ct);
+    return Results.NoContent();
+});
+
 // ---- History and energy (served by the analytics service, proxied so the UI talks to one host) ----
 
 api.MapGet("/history/{deviceId}/{capabilityId}", async (string deviceId, string capabilityId, double? hours, int? bucket, AnalyticsClient analytics, CancellationToken ct) =>
@@ -196,8 +228,7 @@ api.MapGet("/energy/summary", async (int? days, DeviceRegistry registry, HomeCon
     var results = await Task.WhenAll(meters.Select(async m =>
     {
         var (_, body) = await analytics.GetAsync($"energy/{Uri.EscapeDataString(m.Descriptor.Id)}/daily?days={d}&tz={Uri.EscapeDataString(settings.TimeZone)}", ct);
-        var daily = body?.GetProperty("days").EnumerateArray()
-            .Select(e => new EnergyDay(e.GetProperty("date").GetString()!, e.GetProperty("kwh").GetDouble())).ToList() ?? [];
+        var daily = ParseDays(body);
         var power = m.State.GetValueOrDefault("energy_power:measurement") as double?;
         return new EnergyMeter(m.Descriptor.Id, home.Current.Devices.GetValueOrDefault(m.Descriptor.Id)?.Name ?? m.Descriptor.Name, power, daily);
     }));
@@ -216,13 +247,29 @@ api.MapGet("/energy/summary", async (int? days, DeviceRegistry registry, HomeCon
     });
 });
 
+// Tolerates an unexpected analytics response (missing or malformed "days") instead of failing the whole summary.
+static List<EnergyDay> ParseDays(JsonElement? body)
+{
+    if (body is not { ValueKind: JsonValueKind.Object } b || !b.TryGetProperty("days", out var days) || days.ValueKind != JsonValueKind.Array)
+        return [];
+    var result = new List<EnergyDay>();
+    foreach (var e in days.EnumerateArray())
+    {
+        if (e.ValueKind == JsonValueKind.Object
+            && e.TryGetProperty("date", out var date) && date.ValueKind == JsonValueKind.String
+            && e.TryGetProperty("kwh", out var kwh) && kwh.TryGetDouble(out var k))
+            result.Add(new EnergyDay(date.GetString()!, k));
+    }
+    return result;
+}
+
 static TimeZoneInfo FindZone(string id)
 {
     try { return TimeZoneInfo.FindSystemTimeZoneById(id); }
     catch (TimeZoneNotFoundException) { return TimeZoneInfo.Utc; }
 }
 
-app.Map("/ws", (HttpContext http, DeviceRegistry registry, IEventBus bus) => WebSocketHandler.HandleAsync(http, registry, bus));
+app.Map("/ws", (HttpContext http, DeviceRegistry registry, IEventBus bus) => WebSocketHandler.HandleAsync(http, registry, bus, allowedOrigins));
 
 // Single-page UI fallback when the UI is bundled into wwwroot.
 if (Directory.Exists(Path.Combine(app.Environment.ContentRootPath, "wwwroot")))
@@ -235,6 +282,7 @@ await app.RunAsync();
 return 0;
 
 public sealed record CommandRequest(string Capability, JsonElement Value);
+public sealed record HomeSettingsPatch(string? HomeName, double? TariffPerKwh, string? Currency, string? TimeZone);
 public sealed record RoomRequest(string Name, string? Icon, int? Order);
 public sealed record DeviceMetaPatch(string? Name, string? RoomId, string? Icon, bool? Adopted, bool? Favourite, Dictionary<string, string>? ComponentNames);
 public sealed record EnergyDay(string Date, double Kwh);

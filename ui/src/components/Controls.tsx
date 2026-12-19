@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 export function Switch({
   checked,
@@ -69,10 +69,7 @@ export function Slider({
     <label className={`slider ${className}`}>
       <span className="slider-head">
         <span>{label}</span>
-        <output>
-          {Math.round(v)}
-          {unit}
-        </output>
+        <output>{local === undefined ? '—' : `${Math.round(v)}${unit}`}</output>
       </span>
       <input
         type="range"
@@ -93,7 +90,33 @@ export function Slider({
 
 const SWATCHES = ['#ffffff', '#ffd28a', '#ff6b4a', '#ff3d7f', '#b15cff', '#4f8cff', '#2ed1ff', '#3ccf8e', '#f5e663']
 
+/** How long the custom colour input waits after the last drag tick before sending. */
+export const COLOR_DEBOUNCE_MS = 250
+
 export function ColorPicker({ value, onChange, disabled, label }: { value?: string; onChange: (hex: string) => void; disabled?: boolean; label: string }) {
+  // The native colour input fires on every drag tick: preview locally, send once the user pauses.
+  const [draft, setDraft] = useState<string>()
+  const timer = useRef<ReturnType<typeof setTimeout>>(undefined)
+  const latest = useRef({ onChange, draft })
+  latest.current = { onChange, draft }
+  const flush = () => {
+    clearTimeout(timer.current)
+    timer.current = undefined
+    const d = latest.current.draft
+    if (d !== undefined) latest.current.onChange(d)
+    setDraft(undefined)
+  }
+  useEffect(
+    () => () => {
+      // Closing the drawer mid-drag still sends the last colour.
+      if (timer.current !== undefined) {
+        clearTimeout(timer.current)
+        const d = latest.current.draft
+        if (d !== undefined) latest.current.onChange(d)
+      }
+    },
+    [],
+  )
   return (
     <div className="color-picker" role="group" aria-label={label}>
       {SWATCHES.map((c) => (
@@ -108,8 +131,21 @@ export function ColorPicker({ value, onChange, disabled, label }: { value?: stri
           onClick={() => onChange(c)}
         />
       ))}
-      <label className="swatch custom" title="Custom colour">
-        <input type="color" aria-label={`${label} custom`} value={value ?? '#ffffff'} disabled={disabled} onChange={(e) => onChange(e.target.value)} />
+      <label className={`swatch custom${disabled ? ' disabled' : ''}`} title="Custom colour">
+        <input
+          type="color"
+          aria-label={`${label} custom`}
+          value={draft ?? value ?? '#ffffff'}
+          disabled={disabled}
+          onChange={(e) => {
+            const hex = e.target.value
+            latest.current.draft = hex
+            setDraft(hex)
+            clearTimeout(timer.current)
+            timer.current = setTimeout(flush, COLOR_DEBOUNCE_MS)
+          }}
+          onBlur={() => timer.current !== undefined && flush()}
+        />
       </label>
     </div>
   )

@@ -1,4 +1,5 @@
 import type { HomeState } from '../lib/homeState'
+import { activityText } from '../lib/homeState'
 import { Icon } from '../lib/icons'
 import { PageHeader } from '../components/Shell'
 
@@ -17,10 +18,10 @@ export function ActivityPage({ home, onOpen }: { home: HomeState; onOpen: (id: s
             </span>
             {a.deviceId ? (
               <button type="button" className="link-btn" onClick={() => onOpen(a.deviceId!)}>
-                {a.text}
+                {activityText(home, a)}
               </button>
             ) : (
-              <span>{a.text}</span>
+              <span>{activityText(home, a)}</span>
             )}
             <time className="muted">{new Date(a.at).toLocaleTimeString()}</time>
           </li>

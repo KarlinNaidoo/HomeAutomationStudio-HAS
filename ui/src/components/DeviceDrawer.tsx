@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useMemo, useState } from 'react'
-import { api } from '../lib/api'
-import { componentLabel, deviceIcon, formatUptime, formatValue, isDiagnostic, protocolLabel, uptimeSeconds, wifiSignal } from '../lib/devices'
+import { api, ApiError } from '../lib/api'
+import { componentLabel, deviceIcon, formatUptime, formatValue, friendlyLabel, isDiagnostic, primaryToggle, protocolLabel, readingCapabilities, uptimeSeconds, wifiSignal } from '../lib/devices'
 import { timeAgo } from '../lib/format'
 import type { HomeState } from '../lib/homeState'
 import { displayName, effectiveValue, groupByComponent, isPending } from '../lib/homeState'
@@ -11,21 +11,26 @@ import { LineChart } from './charts/LineChart'
 import { DataTable } from './charts/DataTable'
 import { ColorPicker, Segmented, Slider, Switch } from './Controls'
 import { SignalBars } from './SignalBars'
+import { ConfirmButton } from './ConfirmButton'
+import { Portal } from './Portal'
 
 interface Props {
   home: HomeState
   device: DeviceSnapshot
   onClose: () => void
   onCommand: (deviceId: string, capabilityId: string, value: StateValue) => void
+  /** Called after the hub forgot the device, so it can be dropped from local state. */
+  onForgotten?: (deviceId: string) => void
 }
 
-export function DeviceDrawer({ home, device, onClose, onCommand }: Props) {
+export function DeviceDrawer({ home, device, onClose, onCommand, onForgotten }: Props) {
   const id = device.descriptor.id
   const d = device.descriptor
   const meta = home.config.devices[id]
   const name = displayName(home, id)
   const [editing, setEditing] = useState(false)
   const [draftName, setDraftName] = useState(name)
+  const [error, setError] = useState<string>()
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose()
@@ -40,14 +45,32 @@ export function DeviceDrawer({ home, device, onClose, onCommand }: Props) {
   const readings = groups.filter(([, caps]) => !caps.every(isDiagnostic)).filter(([, caps]) => isReading(caps)).map(([component, caps]) => [component, caps[0]] as const)
   const controlGroups = groups.filter(([, caps]) => !isReading(caps))
   const send = (cap: Capability, v: StateValue) => onCommand(id, cap.id, v)
-  const val = (cap: Capability) => effectiveValue(home, id, cap.id)
+  // An offline device's last values may be stale or missing: show them as unknown rather than "0%".
+  const val = (cap: Capability) => (device.online ? effectiveValue(home, id, cap.id) : undefined)
+  const proto = protocolLabel(d)
+  const attempt = (p: Promise<unknown>) => p.then(() => setError(undefined)).catch((e: Error) => setError(e.message))
 
   const saveName = async () => {
     setEditing(false)
-    if (draftName.trim() && draftName.trim() !== name) await api.updateDevice(id, { name: draftName.trim() })
+    if (draftName.trim() && draftName.trim() !== name) await attempt(api.updateDevice(id, { name: draftName.trim() }))
+  }
+
+  const forget = async () => {
+    try {
+      await api.deleteDevice(id)
+    } catch (e) {
+      // Already gone on the hub: drop it here too.
+      if (!(e instanceof ApiError && e.status === 404)) {
+        setError(`Couldn’t forget this device: ${(e as Error).message}`)
+        return
+      }
+    }
+    onForgotten?.(id)
+    onClose()
   }
 
   return (
+    <Portal>
     <div className="drawer-backdrop" onClick={onClose}>
       <aside className="drawer glass" role="dialog" aria-modal="true" aria-label={`${name} details`} onClick={(e) => e.stopPropagation()}>
         <header className="drawer-head">
@@ -73,7 +96,7 @@ export function DeviceDrawer({ home, device, onClose, onCommand }: Props) {
               </h2>
             )}
             <p className="muted">
-              <span className={`dot ${device.online ? 'up' : 'down'}`} /> {device.online ? 'Online' : 'Offline'} · {protocolLabel(d.adapterId)}
+              <span className={`dot ${device.online ? 'up' : 'down'}`} /> {device.online ? 'Online' : 'Offline'} · {proto}
               {d.model ? ` · ${d.model}` : ''}
             </p>
           </div>
@@ -82,7 +105,7 @@ export function DeviceDrawer({ home, device, onClose, onCommand }: Props) {
             className={`icon-btn${meta?.favourite ? ' starred' : ''}`}
             aria-label={meta?.favourite ? 'Remove from favourites' : 'Add to favourites'}
             aria-pressed={!!meta?.favourite}
-            onClick={() => api.updateDevice(id, { favourite: !meta?.favourite })}
+            onClick={() => attempt(api.updateDevice(id, { favourite: !meta?.favourite }))}
           >
             <Icon name="star" />
           </button>
@@ -96,7 +119,7 @@ export function DeviceDrawer({ home, device, onClose, onCommand }: Props) {
           <select
             aria-label="Room"
             value={meta?.roomId ?? ''}
-            onChange={(e) => api.updateDevice(id, { roomId: e.target.value, adopted: true })}
+            onChange={(e) => attempt(api.updateDevice(id, { roomId: e.target.value, adopted: true }))}
           >
             <option value="">No room</option>
             {home.config.rooms.map((r) => (
@@ -106,6 +129,7 @@ export function DeviceDrawer({ home, device, onClose, onCommand }: Props) {
             ))}
           </select>
         </label>
+        {error && <p className="banner warn" role="alert">{error}</p>}
 
         {readings.length > 0 && (
           <section className="drawer-section">
@@ -146,7 +170,7 @@ export function DeviceDrawer({ home, device, onClose, onCommand }: Props) {
                 ))}
                 {readOnly.map((c) => (
                     <div key={c.id} className="reading-row">
-                      <span>{c.deviceClass ? capitalise(c.deviceClass) : 'Value'}</span>
+                      <span>{c.deviceClass ? friendlyLabel(c.deviceClass) : 'Value'}</span>
                       <span className="reading">{formatValue(c, val(c))}</span>
                     </div>
                   ))}
@@ -166,10 +190,10 @@ export function DeviceDrawer({ home, device, onClose, onCommand }: Props) {
             </dd>
             <dt>Wi-Fi signal</dt>
             <dd>
-              <SignalBars dbm={wifiSignal(device)} />
+              <SignalBars dbm={device.online ? wifiSignal(device) : undefined} />
             </dd>
             <dt>Uptime</dt>
-            <dd>{uptimeSeconds(device) !== undefined ? formatUptime(uptimeSeconds(device)!) : '–'}</dd>
+            <dd>{device.online && uptimeSeconds(device) !== undefined ? formatUptime(uptimeSeconds(device)!) : '–'}</dd>
             {diagnostics
               .flatMap(([, caps]) => caps)
               .filter((c) => c.deviceClass !== 'signal_strength' && c.deviceClass !== 'duration')
@@ -179,8 +203,8 @@ export function DeviceDrawer({ home, device, onClose, onCommand }: Props) {
                   <dd>{formatValue(c, val(c))}</dd>
                 </Fragment>
               ))}
-            <dt>Protocol</dt>
-            <dd>{protocolLabel(d.adapterId)}{d.metadata.topic ? ` · ${d.metadata.topic}` : ''}</dd>
+            <dt>Connects via</dt>
+            <dd>{proto}{d.metadata.topic ? ` · ${d.metadata.topic}` : ''}</dd>
             <dt>Manufacturer</dt>
             <dd>{d.manufacturer ?? '–'}</dd>
             <dt>Model</dt>
@@ -201,8 +225,22 @@ export function DeviceDrawer({ home, device, onClose, onCommand }: Props) {
             <dd className="mono">{id}</dd>
           </dl>
         </section>
+
+        <section className="drawer-section danger-zone">
+          <p className="muted">
+            {device.online
+              ? 'Forgetting removes this device and its settings from the hub. If it is still powered on, it will be found again.'
+              : 'Replaced or retired this device? Forget it to remove it from lists and pickers.'}
+          </p>
+          <div>
+            <ConfirmButton label={`Forget ${name}`} question={`Forget ${name}?`} confirmLabel="Forget device" className="btn danger-outline" onConfirm={forget}>
+              <Icon name="trash" size={16} /> Forget device
+            </ConfirmButton>
+          </div>
+        </section>
       </aside>
     </div>
+    </Portal>
   )
 }
 
@@ -256,7 +294,7 @@ function HistorySection({ home, device }: { home: HomeState; device: DeviceSnaps
       ),
     [device.descriptor.capabilities],
   )
-  const preferred = chartable.find((c) => c.id === 'energy_power:measurement') ?? chartable.find((c) => c.kind === 'measurement') ?? chartable[0]
+  const preferred = useMemo(() => primaryChartCapability(device, chartable), [device, chartable])
   const [capId, setCapId] = useState(preferred?.id)
   const [range, setRange] = useState<(typeof RANGES)[number]['value']>('24')
   const [showTable, setShowTable] = useState(false)
@@ -305,6 +343,25 @@ function HistorySection({ home, device }: { home: HomeState; device: DeviceSnaps
         />
       )}
     </section>
+  )
+}
+
+/**
+ * What the history chart opens on: a meter's power, a light or switch's on/off, else the main reading
+ * (air temperature first). Wi-Fi signal and uptime only when there is nothing else.
+ */
+export function primaryChartCapability(device: DeviceSnapshot, chartable: Capability[]): Capability | undefined {
+  const has = (c?: Capability) => (c && chartable.includes(c) ? c : undefined)
+  const readings = readingCapabilities(device).filter((c) => chartable.includes(c))
+  return (
+    chartable.find((c) => c.id === 'energy_power:measurement') ??
+    has(primaryToggle(device)) ??
+    readings.find((c) => c.deviceClass === 'temperature') ??
+    readings.find((c) => c.kind === 'measurement') ??
+    readings[0] ??
+    chartable.find((c) => c.kind === 'on_off') ??
+    chartable.find((c) => !isDiagnostic(c)) ??
+    chartable[0]
   )
 }
 

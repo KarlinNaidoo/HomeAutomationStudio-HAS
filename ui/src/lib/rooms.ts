@@ -1,5 +1,6 @@
 import { api } from './api'
-import { primaryToggle } from './devices'
+import { isAirTemperature, primaryToggle } from './devices'
+import { slug, uniqueId } from './format'
 import type { HomeState } from './homeState'
 import { displayName, effectiveValue } from './homeState'
 import type { DeviceSnapshot, Room } from './types'
@@ -57,7 +58,7 @@ export async function placeInSuggestedRooms(home: Pick<HomeState, 'devices' | 'c
     const s = suggestRoom(home, id)
     if (!s) continue
     if (!s.exists && !created.has(s.roomId)) {
-      await api.saveRoom({ id: s.roomId, name: s.name, icon: s.icon, order: home.config.rooms.length + created.size })
+      await api.saveRoom({ id: s.roomId, name: s.name, icon: s.icon, order: newRoomPlacement(home.config.rooms, s.name).order + created.size })
       created.add(s.roomId)
     }
     await api.updateDevice(id, adopt ? { adopted: true, roomId: s.roomId } : { roomId: s.roomId })
@@ -74,12 +75,21 @@ const avg = (xs: number[]) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.le
 
 /** Average temperature, humidity and light of the given devices' sensors. */
 export function climateOf(devices: DeviceSnapshot[]): Climate {
-  const pick = (test: (c: DeviceSnapshot['descriptor']['capabilities'][number]) => boolean) =>
-    devices.flatMap((d) => (d.online ? d.descriptor.capabilities.filter(test).map((c) => d.state[c.id]) : [])).filter((v): v is number => typeof v === 'number')
+  const pick = (test: (c: DeviceSnapshot['descriptor']['capabilities'][number], d: DeviceSnapshot) => boolean) =>
+    devices.flatMap((d) => (d.online ? d.descriptor.capabilities.filter((c) => test(c, d)).map((c) => d.state[c.id]) : [])).filter((v): v is number => typeof v === 'number')
   return {
-    temperature: avg(pick((c) => c.kind === 'measurement' && c.deviceClass === 'temperature')),
+    // Only air temperatures: a geyser or pipe probe would skew the room average.
+    temperature: avg(pick((c, d) => isAirTemperature(d, c))),
     humidity: avg(pick((c) => c.kind === 'measurement' && c.deviceClass === 'humidity')),
     lux: avg(pick((c) => c.kind === 'measurement' && (c.deviceClass === 'illuminance' || c.unit === 'lx'))),
+  }
+}
+
+/** A new room's id (its name as a slug, then -2, -3... if taken) and an order after every existing room. */
+export function newRoomPlacement(rooms: Pick<Room, 'id' | 'order'>[], name: string): { id: string; order: number } {
+  return {
+    id: uniqueId(slug(name), rooms.map((r) => r.id)),
+    order: rooms.length ? Math.max(...rooms.map((r) => r.order ?? 0)) + 1 : 0,
   }
 }
 

@@ -12,11 +12,19 @@ namespace HomeAutomation.Adapters.Mqtt;
 /// Adapter for devices that announce themselves with MQTT discovery messages: ESPHome first,
 /// and anything else speaking the same format (Tasmota with SetOption19, Zigbee2MQTT, OpenMQTTGateway...).
 /// Entities that share a device identifier are merged into one device.
+/// Devices without an availability topic are marked offline after <c>staleAfter</c> without any message
+/// (default 10 minutes; zero or negative disables it) and come back online with their next message.
 /// </summary>
-public sealed class MqttDiscoveryAdapter(IMqttConnection mqtt, string discoveryPrefix = "homeassistant") : IDeviceAdapter
+public sealed class MqttDiscoveryAdapter(IMqttConnection mqtt, string discoveryPrefix = "homeassistant", TimeSpan? staleAfter = null, TimeProvider? time = null)
+    : IDeviceAdapter
 {
     public const string AdapterId = "mqtt";
+    public static readonly TimeSpan DefaultStaleAfter = TimeSpan.FromMinutes(10);
     public string Id => AdapterId;
+
+    private readonly TimeSpan _staleAfter = staleAfter ?? DefaultStaleAfter;
+    private readonly TimeProvider _time = time ?? TimeProvider.System;
+    private ITimer? _staleTimer;
 
     private readonly ConcurrentDictionary<string, DeviceEntry> _devices = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, Func<string, Task>>> _topicHandlers = new(StringComparer.Ordinal);
@@ -27,6 +35,35 @@ public sealed class MqttDiscoveryAdapter(IMqttConnection mqtt, string discoveryP
     {
         _ctx = context;
         await mqtt.SubscribeAsync($"{discoveryPrefix}/#", OnDiscoveryAsync, cancellationToken).ConfigureAwait(false);
+        if (_staleAfter > TimeSpan.Zero)
+        {
+            var period = TimeSpan.FromTicks(Math.Clamp(_staleAfter.Ticks / 4, TimeSpan.FromMilliseconds(50).Ticks, TimeSpan.FromSeconds(30).Ticks));
+            _staleTimer = _time.CreateTimer(_ => _ = CheckStaleAsync(), null, period, period);
+        }
+    }
+
+    /// <summary>Marks devices without an availability topic offline when they have been silent for too long.</summary>
+    public async Task CheckStaleAsync()
+    {
+        if (_ctx is null || _staleAfter <= TimeSpan.Zero) return;
+        var now = _time.GetUtcNow();
+        foreach (var device in _devices.Values)
+        {
+            bool goOffline;
+            lock (device)
+            {
+                goOffline = !device.Stale && !device.Entities.Values.Any(e => e.Availability.Count > 0)
+                            && now - device.LastMessage >= _staleAfter;
+                if (goOffline) device.Stale = true;
+            }
+            if (!goOffline) continue;
+            try
+            {
+                _ctx.Logger.LogInformation("No message from {Device} for {Minutes:F0} min; marking it offline", device.Id, _staleAfter.TotalMinutes);
+                await _ctx.AvailabilityChangedAsync(device.Id, false).ConfigureAwait(false);
+            }
+            catch (Exception ex) { _ctx.Logger.LogWarning(ex, "Marking {Device} offline failed", device.Id); }
+        }
     }
 
     public static string DeviceIdFor(string deviceKey) => $"{AdapterId}:{deviceKey}";
@@ -51,7 +88,7 @@ public sealed class MqttDiscoveryAdapter(IMqttConnection mqtt, string discoveryP
         }
 
         var deviceId = DeviceIdFor(entity.DeviceKey);
-        var device = _devices.GetOrAdd(deviceId, id => new DeviceEntry(id));
+        var device = _devices.GetOrAdd(deviceId, id => new DeviceEntry(id) { LastMessage = _time.GetUtcNow() });
         lock (device)
         {
             device.Entities[entity.ObjectId] = entity;
@@ -114,13 +151,20 @@ public sealed class MqttDiscoveryAdapter(IMqttConnection mqtt, string discoveryP
         }
     }
 
-    private Task OnStateAsync(string deviceId, DiscoveredEntity e, string payload)
+    private async Task OnStateAsync(string deviceId, DiscoveredEntity e, string payload)
     {
-        if (!_devices.TryGetValue(deviceId, out var dev)) return Task.CompletedTask;
+        if (!_devices.TryGetValue(deviceId, out var dev)) return;
+        bool wasStale;
         lock (dev)
-            if (!dev.Entities.TryGetValue(e.ObjectId, out var current) || current != e) return Task.CompletedTask;
+        {
+            if (!dev.Entities.TryGetValue(e.ObjectId, out var current) || current != e) return;
+            dev.LastMessage = _time.GetUtcNow();
+            wasStale = dev.Stale;
+            dev.Stale = false;
+        }
+        if (wasStale) await _ctx!.AvailabilityChangedAsync(deviceId, true).ConfigureAwait(false);
         var changes = ParseState(e, payload);
-        return changes.Count == 0 ? Task.CompletedTask : _ctx!.StateChangedAsync(deviceId, changes).AsTask();
+        if (changes.Count > 0) await _ctx!.StateChangedAsync(deviceId, changes).ConfigureAwait(false);
     }
 
     public static Dictionary<string, object?> ParseState(DiscoveredEntity e, string payload)
@@ -280,11 +324,16 @@ public sealed class MqttDiscoveryAdapter(IMqttConnection mqtt, string discoveryP
         }
     }
 
-    public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    public async ValueTask DisposeAsync()
+    {
+        if (_staleTimer is not null) await _staleTimer.DisposeAsync().ConfigureAwait(false);
+    }
 
     private sealed class DeviceEntry(string id)
     {
         public string Id { get; } = id;
+        public DateTimeOffset LastMessage { get; set; }
+        public bool Stale { get; set; }
         public Dictionary<string, DiscoveredEntity> Entities { get; } = new(StringComparer.Ordinal);
         public Dictionary<string, string> ConfigTopics { get; } = new(StringComparer.Ordinal);
     }

@@ -77,13 +77,20 @@ public static partial class HaDiscovery
         catch (JsonException) { return null; }
 
         var baseTopic = Str(cfg, "~");
+        // Topics come from an untrusted payload: a wildcard would subscribe us to unrelated traffic (or all of it).
+        var invalidTopic = false;
+        string? Checked(string? t)
+        {
+            if (t is not null && !MqttTopic.IsValidTopic(t)) invalidTopic = true;
+            return t;
+        }
         string? Topic(string key)
         {
             var v = Str(cfg, key);
-            if (v is null || baseTopic is null) return v;
-            if (v.StartsWith('~')) return baseTopic + v[1..];
-            if (v.EndsWith('~')) return v[..^1] + baseTopic;
-            return v;
+            if (v is null || baseTopic is null) return Checked(v);
+            if (v.StartsWith('~')) return Checked(baseTopic + v[1..]);
+            if (v.EndsWith('~')) return Checked(v[..^1] + baseTopic);
+            return Checked(v);
         }
 
         var dev = cfg["device"] as JsonObject;
@@ -105,9 +112,14 @@ public static partial class HaDiscovery
             {
                 if (Str(item, "topic") is not { } t) continue;
                 if (baseTopic is not null && t.StartsWith('~')) t = baseTopic + t[1..];
+                Checked(t);
                 availability.Add((t, Str(item, "payload_available") ?? defOn, Str(item, "payload_not_available") ?? defOff));
             }
         }
+
+        var stateTopic = Topic("state_topic");
+        var commandTopic = Topic("command_topic");
+        if (invalidTopic) return null;
 
         var colorModes = (cfg["supported_color_modes"] as JsonArray)?.Select(n => n?.ToString()).ToHashSet() ?? [];
         var jsonSchema = Str(cfg, "schema") == "json";
@@ -124,8 +136,8 @@ public static partial class HaDiscovery
             DeviceKey = Sanitize(deviceKey),
             UniqueId = Str(cfg, "unique_id") ?? $"{deviceKey}_{objectId}",
             Name = Str(cfg, "name"),
-            StateTopic = Topic("state_topic"),
-            CommandTopic = Topic("command_topic"),
+            StateTopic = stateTopic,
+            CommandTopic = commandTopic,
             Availability = availability,
             PayloadOn = Str(cfg, "payload_on") ?? (component == "binary_sensor" ? "ON" : "ON"),
             PayloadOff = Str(cfg, "payload_off") ?? "OFF",

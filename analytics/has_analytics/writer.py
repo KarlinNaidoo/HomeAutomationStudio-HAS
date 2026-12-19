@@ -13,8 +13,20 @@ log = logging.getLogger(__name__)
 
 
 class BatchWriter:
-    def __init__(self, store: Store, max_batch: int = 500, max_delay: float = 1.0, max_buffer: int = 100_000) -> None:
+    def __init__(
+        self,
+        store: Store,
+        max_batch: int = 500,
+        max_delay: float = 1.0,
+        max_buffer: int = 100_000,
+        max_attempts: int = 5,
+    ) -> None:
         self._store = store
+        self._max_attempts = max_attempts
+        self._attempts = 0  # consecutive failures of the batch at the head of the buffer
+        # flush() is called by the background loop and by API handlers; serialise it so the same
+        # rows are never written twice and the buffer is never trimmed by two writers at once.
+        self._lock = asyncio.Lock()
         self._max_batch = max_batch
         self._max_delay = max_delay
         self._max_buffer = max_buffer
@@ -51,16 +63,57 @@ class BatchWriter:
             await self.flush()
 
     async def flush(self) -> None:
-        while self._buffer:
-            batch = self._buffer[: self._max_batch]
+        async with self._lock:
+            while self._buffer:
+                # Pop the batch first: add() may append (and trim) while we await the write.
+                batch = self._buffer[: self._max_batch]
+                del self._buffer[: len(batch)]
+                try:
+                    await self._store.write(batch)
+                except Exception:
+                    self.failures += 1
+                    self._attempts += 1
+                    if self._attempts < self._max_attempts:
+                        log.exception("Writing %d rows failed; will retry", len(batch))
+                        self._requeue(batch)
+                        return
+                    # The same batch keeps failing: maybe one bad row poisons it. Write row by row
+                    # and drop only the rows that still fail, so the pipeline can move on.
+                    log.exception("Writing %d rows failed %d times; retrying row by row", len(batch), self._attempts)
+                    if not await self._write_rows_individually(batch):
+                        return
+                    self._attempts = 0
+                    continue
+                self._attempts = 0
+                self.written += len(batch)
+
+    def _requeue(self, batch: list[StateRow]) -> None:
+        self._buffer[:0] = batch
+        overflow = len(self._buffer) - self._max_buffer
+        if overflow > 0:  # keep the newest data
+            del self._buffer[:overflow]
+            self.dropped += overflow
+
+    async def _write_rows_individually(self, batch: list[StateRow]) -> bool:
+        """Returns False (and requeues the batch) if no single row could be written: the database is
+        simply down, so dropping rows would lose good data."""
+        ok = 0
+        bad: list[StateRow] = []
+        for r in batch:
             try:
-                await self._store.write(batch)
-            except Exception:  # keep rows and retry on the next cycle
-                self.failures += 1
-                log.exception("Writing %d rows failed; will retry", len(batch))
-                return
-            del self._buffer[: len(batch)]
-            self.written += len(batch)
+                await self._store.write([r])
+                ok += 1
+            except Exception:
+                bad.append(r)
+        if ok == 0 and bad:
+            self._attempts = 0  # back to cheap batch retries until the database answers again
+            self._requeue(batch)
+            return False
+        self.written += ok
+        if bad:
+            self.dropped += len(bad)
+            log.error("Dropped %d rows that could not be written: first %r", len(bad), bad[0])
+        return True
 
     async def stop(self) -> None:
         if self._task:

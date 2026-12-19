@@ -1,27 +1,50 @@
 import { useEffect, useMemo, useState } from 'react'
 import { api } from '../lib/api'
-import { componentLabel, formatValue } from '../lib/devices'
-import { slug } from '../lib/format'
+import { componentLabel, formatValue, friendlyLabel, labelWithTag, withoutStaleDuplicates } from '../lib/devices'
+import { slug, uniqueId } from '../lib/format'
 import type { HomeState } from '../lib/homeState'
 import { displayName, prettify } from '../lib/homeState'
 import { Icon } from '../lib/icons'
 import type { AutomationRule, Capability, StateMatch, StateValue } from '../lib/types'
 import { ColorPicker, Slider, Switch } from '../components/Controls'
 import { PageHeader } from '../components/Shell'
+import { ConfirmButton } from '../components/ConfirmButton'
+import { Portal } from '../components/Portal'
 
 type Action = AutomationRule['actions'][number]
 
-export function AutomationsPage({ home }: { home: HomeState }) {
+export function AutomationsPage({ home, onChanged }: { home: HomeState; onChanged?: () => void }) {
   const [rules, setRules] = useState<AutomationRule[]>([])
   const [editing, setEditing] = useState<AutomationRule | null>(null)
   const [error, setError] = useState<string>()
-  const reload = () => api.automations().then(setRules).catch((e) => setError(e.message))
+  const reload = () =>
+    api
+      .automations()
+      .then((r) => {
+        setRules(r)
+        onChanged?.()
+      })
+      .catch((e) => setError(e.message))
   useEffect(() => {
     reload()
   }, [])
 
   const toggle = async (r: AutomationRule) => {
-    await api.saveAutomation({ ...r, enabled: !r.enabled })
+    try {
+      await api.saveAutomation({ ...r, enabled: !r.enabled })
+      setError(undefined)
+    } catch (e) {
+      setError(`Couldn’t ${r.enabled ? 'pause' : 'resume'} “${r.name || r.id}”: ${(e as Error).message}`)
+    }
+    reload()
+  }
+  const remove = async (r: AutomationRule) => {
+    try {
+      await api.deleteAutomation(r.id)
+      setError(undefined)
+    } catch (e) {
+      setError(`Couldn’t delete “${r.name || r.id}”: ${(e as Error).message}`)
+    }
     reload()
   }
 
@@ -36,7 +59,11 @@ export function AutomationsPage({ home }: { home: HomeState }) {
           </button>
         }
       />
-      {error && <p className="banner warn">{error}</p>}
+      {error && (
+        <p className="banner warn" role="alert">
+          {error}
+        </p>
+      )}
       {rules.length === 0 && !editing && (
         <div className="empty glass">
           <Icon name="flow" size={36} />
@@ -68,14 +95,9 @@ export function AutomationsPage({ home }: { home: HomeState }) {
               <button type="button" className="btn ghost" onClick={() => setEditing(r)}>
                 <Icon name="edit" size={16} /> Edit
               </button>
-              <button
-                type="button"
-                className="btn ghost danger"
-                aria-label={`Delete ${r.name || r.id}`}
-                onClick={() => api.deleteAutomation(r.id).then(reload)}
-              >
+              <ConfirmButton label={`Delete ${r.name || r.id}`} question={`Delete “${r.name || r.id}”?`} confirmLabel="Delete" onConfirm={() => remove(r)}>
                 <Icon name="trash" size={16} /> Delete
-              </button>
+              </ConfirmButton>
             </div>
           </article>
         ))}
@@ -85,6 +107,7 @@ export function AutomationsPage({ home }: { home: HomeState }) {
           home={home}
           initial={editing}
           isNew={!rules.some((r) => r.id === editing.id)}
+          takenIds={rules.map((r) => r.id)}
           onCancel={() => setEditing(null)}
           onSaved={() => {
             setEditing(null)
@@ -104,15 +127,29 @@ function capOf(home: HomeState, deviceId: string, capabilityId: string): Capabil
   return home.devices[deviceId]?.descriptor.capabilities.find((c) => c.id === capabilityId)
 }
 
-function capLabel(home: HomeState, deviceId: string, c: Capability) {
+const KIND_WORD: Record<string, string> = { on_off: 'power', brightness: 'brightness', color_rgb: 'colour', color_temp: 'white tone', effect: 'effect', measurement: '', binary_state: '' }
+const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()
+
+/**
+ * What a capability is called next to its device. A component named like the device itself
+ * ("Bedside Lamp" on Bedside Lamp, "Cabinet Strip" on Kitchen Cabinet Strip) is left out, so we say
+ * "Bedside Lamp power", never "Bedside Lamp bedside lamp power".
+ */
+export function capLabel(home: HomeState, deviceId: string, c: Capability): string {
   const comp = componentLabel(home, deviceId, c.component, home.devices[deviceId]?.descriptor.metadata[`name.${c.component}`])
-  const kind: Record<string, string> = { on_off: 'power', brightness: 'brightness', color_rgb: 'colour', color_temp: 'white tone', effect: 'effect', measurement: '', binary_state: '' }
-  return [comp, kind[c.kind]].filter(Boolean).join(' ')
+  const word = KIND_WORD[c.kind] ?? ''
+  const a = norm(comp)
+  const b = norm(displayName(home, deviceId))
+  if (a && b && (b.includes(a) || a.includes(b))) {
+    const only = word || (c.deviceClass ? friendlyLabel(c.deviceClass).toLowerCase() : '')
+    return only ? only.charAt(0).toUpperCase() + only.slice(1) : comp
+  }
+  return [comp, word].filter(Boolean).join(' ')
 }
 
 export function describeMatch(home: HomeState, m: StateMatch): string {
   const cap = capOf(home, m.deviceId, m.capabilityId)
-  const who = `${displayName(home, m.deviceId)} ${cap ? capLabel(home, m.deviceId, cap).toLowerCase() : prettify(m.capabilityId)}`
+  const who = `${displayName(home, m.deviceId)} ${cap ? lowerFirst(capLabel(home, m.deviceId, cap)) : prettify(m.capabilityId)}`
   if (m.equalTo !== undefined) return `${who} becomes ${cap ? formatValue(cap, m.equalTo) : String(m.equalTo)}`
   if (m.above !== undefined && m.below !== undefined) return `${who} is between ${m.above} and ${m.below}`
   if (m.above !== undefined) return `${who} rises above ${m.above}${cap?.unit ? ` ${cap.unit}` : ''}`
@@ -125,31 +162,81 @@ export function describeAction(home: HomeState, a: Action): string {
   const name = displayName(home, a.deviceId)
   const delay = a.delayMs ? ` after ${Math.round(a.delayMs / 1000)}s` : ''
   if (cap?.kind === 'on_off') return `turn ${a.value === true ? 'on' : 'off'} ${name}${delay}`
-  return `set ${name} ${cap ? capLabel(home, a.deviceId, cap).toLowerCase() : a.capabilityId} to ${cap ? formatValue(cap, a.value) : String(a.value)}${delay}`
+  return `set ${name} ${cap ? lowerFirst(capLabel(home, a.deviceId, cap)) : a.capabilityId} to ${cap ? formatValue(cap, a.value) : String(a.value)}${delay}`
 }
 
-function RuleEditor({ home, initial, isNew, onCancel, onSaved }: { home: HomeState; initial: AutomationRule; isNew: boolean; onCancel: () => void; onSaved: () => void }) {
+/** Lowercases the first letter only, so device names keep their capitals ("Hall Sensor"). */
+const lowerFirst = (s: string) => s.charAt(0).toLowerCase() + s.slice(1)
+
+const incomplete = (m: { deviceId: string; capabilityId: string }) => !m.deviceId || !m.capabilityId
+
+/** Why the rule can't be saved yet, or undefined when it can. */
+export function ruleProblem(rule: AutomationRule): string | undefined {
+  if (!rule.name.trim()) return 'Give the automation a name.'
+  if (incomplete(rule.trigger)) return 'Choose what starts the automation.'
+  if (rule.conditions.some(incomplete)) return 'Every condition needs a device and what to check. Finish it or remove it.'
+  if (rule.actions.length === 0) return 'Add at least one action.'
+  if (rule.actions.some(incomplete)) return 'Every action needs a device and what to change.'
+  return undefined
+}
+
+function RuleEditor({
+  home,
+  initial,
+  isNew,
+  takenIds,
+  onCancel,
+  onSaved,
+}: {
+  home: HomeState
+  initial: AutomationRule
+  isNew: boolean
+  takenIds: string[]
+  onCancel: () => void
+  onSaved: () => void
+}) {
   const [rule, setRule] = useState<AutomationRule>(initial)
   const [error, setError] = useState<string>()
+  const [attempted, setAttempted] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const inUse = [rule.trigger, ...rule.conditions, ...rule.actions].map((m) => m.deviceId).filter(Boolean)
   const devices = useMemo(
-    () => Object.values(home.devices).sort((a, b) => displayName(home, a.descriptor.id).localeCompare(displayName(home, b.descriptor.id))),
-    [home],
+    () =>
+      // An offline device named exactly like an online one is a stale duplicate: hide it unless this rule uses it.
+      withoutStaleDuplicates(home, Object.values(home.devices), inUse).sort((a, b) =>
+        displayName(home, a.descriptor.id).localeCompare(displayName(home, b.descriptor.id)),
+      ),
+    [home, inUse.join('|')],
   )
+  const problem = ruleProblem(rule)
+  // Validation problems update live once the user tried to save; otherwise show what the hub said.
+  const message = attempted && problem ? problem : error
+  const hint = (m: { deviceId: string; capabilityId: string }, text: string) => (attempted && incomplete(m) ? text : undefined)
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onCancel()
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [onCancel])
 
   const save = async () => {
-    if (!rule.name.trim()) return setError('Give the automation a name.')
-    if (!rule.trigger.deviceId || !rule.trigger.capabilityId) return setError('Choose what starts the automation.')
-    if (rule.actions.some((a) => !a.deviceId || !a.capabilityId)) return setError('Every action needs a device and what to change.')
-    const id = isNew ? uniqueId(slug(rule.name)) : rule.id
+    setAttempted(true)
+    setError(undefined)
+    if (problem) return
+    const id = isNew ? uniqueId(slug(rule.name), takenIds) : rule.id
+    setSaving(true)
     try {
       await api.saveAutomation({ ...rule, id, name: rule.name.trim() })
       onSaved()
     } catch (e) {
-      setError((e as Error).message)
+      setError(`The hub didn’t save this automation: ${(e as Error).message}`)
+    } finally {
+      setSaving(false)
     }
   }
 
   return (
+    <Portal>
     <div className="drawer-backdrop" onClick={onCancel}>
       <aside className="drawer glass wide" role="dialog" aria-modal="true" aria-label={isNew ? 'New automation' : 'Edit automation'} onClick={(e) => e.stopPropagation()}>
         <header className="drawer-head">
@@ -165,13 +252,13 @@ function RuleEditor({ home, initial, isNew, onCancel, onSaved }: { home: HomeSta
           <input value={rule.name} placeholder="Hallway motion light" onChange={(e) => setRule({ ...rule, name: e.target.value })} />
         </label>
 
-        <div className="step when">
+        <Step className="when" hint={hint(rule.trigger, 'Choose a device and what to watch.')}>
           <span className="token when">When</span>
           <MatchEditor home={home} devices={devices} value={rule.trigger} onChange={(trigger) => setRule({ ...rule, trigger })} label="Trigger" />
-        </div>
+        </Step>
 
         {rule.conditions.map((c, i) => (
-          <div className="step if" key={i}>
+          <Step className="if" key={i} hint={hint(c, 'Choose a device and what to check, or remove this condition.')}>
             <span className="token if">and only if</span>
             <MatchEditor
               home={home}
@@ -183,14 +270,14 @@ function RuleEditor({ home, initial, isNew, onCancel, onSaved }: { home: HomeSta
             <button type="button" className="icon-btn" aria-label={`Remove condition ${i + 1}`} onClick={() => setRule({ ...rule, conditions: rule.conditions.filter((_, j) => j !== i) })}>
               <Icon name="close" size={16} />
             </button>
-          </div>
+          </Step>
         ))}
         <button type="button" className="link-btn" onClick={() => setRule({ ...rule, conditions: [...rule.conditions, { deviceId: '', capabilityId: '' }] })}>
           + Add a condition
         </button>
 
         {rule.actions.map((a, i) => (
-          <div className="step then" key={i}>
+          <Step className="then" key={i} hint={hint(a, 'Choose a device and what to change.')}>
             <span className="token then">{i === 0 ? 'Then' : 'and'}</span>
             <ActionEditor
               home={home}
@@ -204,7 +291,7 @@ function RuleEditor({ home, initial, isNew, onCancel, onSaved }: { home: HomeSta
                 <Icon name="close" size={16} />
               </button>
             )}
-          </div>
+          </Step>
         ))}
         <button type="button" className="link-btn" onClick={() => setRule({ ...rule, actions: [...rule.actions, { deviceId: '', capabilityId: '', value: true }] })}>
           + Add another action
@@ -222,22 +309,32 @@ function RuleEditor({ home, initial, isNew, onCancel, onSaved }: { home: HomeSta
           <span className="muted">seconds before running again</span>
         </label>
 
-        {error && <p className="banner warn">{error}</p>}
+        {message && (
+          <p className="banner warn" role="alert">
+            {message}
+          </p>
+        )}
         <div className="drawer-foot">
           <button type="button" className="btn ghost" onClick={onCancel}>
             Cancel
           </button>
-          <button type="button" className="btn primary" onClick={save}>
-            Save automation
+          <button type="button" className="btn primary" onClick={save} disabled={saving} aria-disabled={!!problem || undefined}>
+            {saving ? 'Saving…' : 'Save automation'}
           </button>
         </div>
       </aside>
     </div>
+    </Portal>
   )
 }
 
-function uniqueId(base: string) {
-  return `${base}-${Math.random().toString(36).slice(2, 6)}`
+function Step({ className, hint, children }: { className: string; hint?: string; children: React.ReactNode }) {
+  return (
+    <div className={`step ${className}${hint ? ' invalid' : ''}`}>
+      {children}
+      {hint && <p className="step-hint">{hint}</p>}
+    </div>
+  )
 }
 
 type DeviceList = HomeState['devices'][string][]
@@ -274,7 +371,7 @@ function DeviceCapPicker({
         <option value="">Choose a device…</option>
         {eligible.map((d) => (
           <option key={d.descriptor.id} value={d.descriptor.id}>
-            {displayName(home, d.descriptor.id)}
+            {labelWithTag(home, d.descriptor.id)}
           </option>
         ))}
       </select>

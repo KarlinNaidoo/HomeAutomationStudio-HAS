@@ -39,10 +39,22 @@ public sealed record TasmotaDevice
         return t.EndsWith('/') ? t : t + "/";
     }
 
-    /// <summary>Number of active POWER outputs; Tasmota names a single output "POWER", else "POWER1..n".</summary>
+    /// <summary>Number of switchable outputs (relays and lights) this device exposes.</summary>
     public int PowerCount => Relays.Count(r => r is 1 or 2);
 
-    public string PowerKey(int index) => PowerCount == 1 ? "POWER" : $"POWER{index}";
+    /// <summary>All relay slots in use, shutters included; Tasmota numbers POWERn over all of them.</summary>
+    public int RelaySlotCount => Relays.Count(r => r != 0);
+
+    /// <summary>
+    /// The POWER key for relay number <paramref name="relay"/> (1-based position in the "rl" list). Tasmota calls the
+    /// output plain "POWER" only when the device has exactly one relay slot; otherwise POWERn uses the slot number, so
+    /// shutters and gaps in the list keep the numbering of the remaining relays.
+    /// </summary>
+    public string PowerKey(int relay) => RelaySlotCount == 1 ? "POWER" : $"POWER{relay}";
+
+    /// <summary>True when every topic derived from this config is a concrete MQTT topic (no wildcards, no empty levels).</summary>
+    public bool HasValidTopics
+        => MqttTopic.IsValidTopic(CommandTopic("POWER")) && MqttTopic.IsValidTopic(StatTopic("RESULT")) && MqttTopic.IsValidTopic(TeleTopic("STATE"));
 }
 
 /// <summary>
@@ -80,7 +92,7 @@ public sealed class TasmotaAdapter(IMqttConnection mqtt) : IDeviceAdapter
         JsonObject? j;
         try { j = JsonNode.Parse(payload) as JsonObject; }
         catch (JsonException) { return null; }
-        if (j is null || j["mac"]?.ToString() is not { } mac || j["t"]?.ToString() is not { } topic) return null;
+        if (j is null || j["mac"]?.ToString() is not { Length: > 0 } mac || j["t"]?.ToString() is not { Length: > 0 } topic) return null;
         var fn = (j["fn"] as JsonArray)?.Select(n => n?.ToString() ?? "").ToArray() ?? [];
         return new TasmotaDevice
         {
@@ -98,7 +110,7 @@ public sealed class TasmotaAdapter(IMqttConnection mqtt) : IDeviceAdapter
             Relays = (j["rl"] as JsonArray)?.Select(n => n is JsonValue v && v.TryGetValue<int>(out var i) ? i : 0).ToArray() ?? [],
             LightSubtype = j["lt_st"] is JsonValue lv && lv.TryGetValue<int>(out var lt) ? lt : 0,
             FriendlyNames = fn,
-        };
+        } is { HasValidTopics: true } device ? device : null;
     }
 
     private async Task OnConfigAsync(MqttMessage msg)
@@ -108,32 +120,46 @@ public sealed class TasmotaAdapter(IMqttConnection mqtt) : IDeviceAdapter
         var id = DeviceIdFor(mac);
         if (msg.Payload.Length == 0)
         {
-            if (_devices.TryRemove(id, out _)) await _ctx!.DeviceRemovedAsync(id).ConfigureAwait(false);
+            if (_devices.TryRemove(id, out var gone))
+            {
+                gone.Unsubscribe();
+                await _ctx!.DeviceRemovedAsync(id).ConfigureAwait(false);
+            }
             return;
         }
         var cfg = ParseConfig(msg.PayloadText);
         if (cfg is null)
         {
-            _ctx!.Logger.LogWarning("Malformed Tasmota discovery on {Topic}", msg.Topic);
+            _ctx!.Logger.LogWarning("Malformed Tasmota discovery on {Topic} (bad JSON, missing fields or wildcard topics)", msg.Topic);
             return;
         }
 
-        var isNew = false;
-        var entry = _devices.AddOrUpdate(id, _ => { isNew = true; return new Entry(cfg); }, (_, e) => { e.Config = cfg; return e; });
+        var entry = _devices.AddOrUpdate(id, _ => new Entry(cfg), (_, e) => { e.Config = cfg; return e; });
         await _ctx!.DeviceDiscoveredAsync(BuildDescriptor(id, entry)).ConfigureAwait(false);
-        if (!isNew) return;
 
-        await mqtt.SubscribeAsync(cfg.TeleTopic("LWT"), m =>
+        // Subscribe once per set of topics: a repeated config is a no-op, a changed topic replaces the old handlers.
+        var key = cfg.StatTopic("") + "|" + cfg.TeleTopic("");
+        lock (entry)
         {
-            var c = entry.Config;
-            if (m.PayloadText == c.Online) return _ctx.AvailabilityChangedAsync(id, true).AsTask();
-            if (m.PayloadText == c.Offline) return _ctx.AvailabilityChangedAsync(id, false).AsTask();
-            return Task.CompletedTask;
-        }).ConfigureAwait(false);
-        await mqtt.SubscribeAsync(cfg.StatTopic("RESULT"), m => OnStateJsonAsync(id, m)).ConfigureAwait(false);
-        await mqtt.SubscribeAsync(cfg.TeleTopic("STATE"), m => OnStateJsonAsync(id, m)).ConfigureAwait(false);
-        await mqtt.SubscribeAsync(cfg.TeleTopic("SENSOR"), m => OnSensorJsonAsync(id, m)).ConfigureAwait(false);
-        await mqtt.SubscribeAsync(cfg.StatTopic("+"), m => OnStatPowerAsync(id, m)).ConfigureAwait(false);
+            if (entry.SubscribedKey == key) return;
+            entry.SubscribedKey = key;
+        }
+        entry.Unsubscribe(resetKey: false);
+        var subs = new List<IDisposable>
+        {
+            await mqtt.SubscribeAsync(cfg.TeleTopic("LWT"), m =>
+            {
+                var c = entry.Config;
+                if (m.PayloadText == c.Online) return _ctx.AvailabilityChangedAsync(id, true).AsTask();
+                if (m.PayloadText == c.Offline) return _ctx.AvailabilityChangedAsync(id, false).AsTask();
+                return Task.CompletedTask;
+            }).ConfigureAwait(false),
+            await mqtt.SubscribeAsync(cfg.StatTopic("RESULT"), m => OnStateJsonAsync(id, m)).ConfigureAwait(false),
+            await mqtt.SubscribeAsync(cfg.TeleTopic("STATE"), m => OnStateJsonAsync(id, m)).ConfigureAwait(false),
+            await mqtt.SubscribeAsync(cfg.TeleTopic("SENSOR"), m => OnSensorJsonAsync(id, m)).ConfigureAwait(false),
+            await mqtt.SubscribeAsync(cfg.StatTopic("+"), m => OnStatPowerAsync(id, m)).ConfigureAwait(false),
+        };
+        entry.SetSubscriptions(subs);
     }
 
     private async Task OnSensorsConfigAsync(MqttMessage msg)
@@ -253,15 +279,13 @@ public sealed class TasmotaAdapter(IMqttConnection mqtt) : IDeviceAdapter
     public static Dictionary<string, object?> ParseState(TasmotaDevice cfg, JsonObject j)
     {
         var changes = new Dictionary<string, object?>();
-        var n = 0;
         string? lightComponent = null;
         for (var i = 0; i < cfg.Relays.Length; i++)
         {
             if (cfg.Relays[i] is not (1 or 2)) continue;
-            n++;
-            var component = ComponentFor(cfg, i, n);
+            var component = ComponentFor(cfg, i);
             if (cfg.Relays[i] == 2) lightComponent ??= component;
-            if (j[cfg.PowerKey(n)]?.ToString() is { } p)
+            if (j[cfg.PowerKey(i + 1)]?.ToString() is { } p)
                 changes[Capability.MakeId(component, CapabilityKinds.OnOff)] = p == "ON";
         }
         if (lightComponent is not null)
@@ -289,8 +313,9 @@ public sealed class TasmotaAdapter(IMqttConnection mqtt) : IDeviceAdapter
         return s.Length >= 6 && Core.Engine.CapabilityValues.TryParseHex(s[..6], out rgb);
     }
 
-    private static string ComponentFor(TasmotaDevice cfg, int slot, int n)
-        => cfg.Relays[slot] == 2 ? (cfg.PowerCount == 1 ? "light" : $"light{n}") : (cfg.PowerCount == 1 ? "relay" : $"relay{n}");
+    /// <summary>"relay"/"light" for a device with one output, else numbered by relay slot (relay3 = POWER3).</summary>
+    public static string ComponentFor(TasmotaDevice cfg, int slot)
+        => (cfg.Relays[slot] == 2 ? "light" : "relay") + (cfg.PowerCount == 1 ? "" : (slot + 1).ToString(CultureInfo.InvariantCulture));
 
     public async Task<CommandResult> ExecuteAsync(DeviceCommand command, DeviceDescriptor device, CancellationToken cancellationToken)
     {
@@ -301,8 +326,11 @@ public sealed class TasmotaAdapter(IMqttConnection mqtt) : IDeviceAdapter
         switch (cap.Kind)
         {
             case CapabilityKinds.OnOff:
-                var index = int.TryParse(new string(cap.Component.Where(char.IsDigit).ToArray()), out var k) ? k : 1;
-                cmd = cfg.PowerKey(index);
+                var slot = -1;
+                for (var i = 0; i < cfg.Relays.Length && slot < 0; i++)
+                    if (cfg.Relays[i] is 1 or 2 && ComponentFor(cfg, i) == cap.Component) slot = i;
+                if (slot < 0) return CommandResult.Fail("unknown output");
+                cmd = cfg.PowerKey(slot + 1);
                 payload = command.Value is true ? "ON" : "OFF";
                 break;
             case CapabilityKinds.Brightness:
@@ -336,12 +364,10 @@ public sealed class TasmotaAdapter(IMqttConnection mqtt) : IDeviceAdapter
         var caps = new List<Capability>();
         var meta = new Dictionary<string, string> { ["protocol"] = "tasmota", ["topic"] = cfg.Topic };
         if (cfg.Ip is not null) meta["ip"] = cfg.Ip;
-        var n = 0;
         for (var i = 0; i < cfg.Relays.Length; i++)
         {
             if (cfg.Relays[i] is not (1 or 2)) continue;
-            n++;
-            var component = ComponentFor(cfg, i, n);
+            var component = ComponentFor(cfg, i);
             caps.Add(Capability.Create(component, CapabilityKinds.OnOff, true));
             if (cfg.FriendlyNames.Length > i && !string.IsNullOrEmpty(cfg.FriendlyNames[i])) meta["name." + component] = cfg.FriendlyNames[i];
             if (cfg.Relays[i] == 2)
@@ -391,5 +417,19 @@ public sealed class TasmotaAdapter(IMqttConnection mqtt) : IDeviceAdapter
         public string[] SensorKeys = [];
         public string TempUnit = "C";
         public bool HasDiagnostics;
+        public string? SubscribedKey;
+        private List<IDisposable> _subs = [];
+
+        public void SetSubscriptions(List<IDisposable> subs)
+        {
+            lock (this) _subs = subs;
+        }
+
+        public void Unsubscribe(bool resetKey = true)
+        {
+            List<IDisposable> old;
+            lock (this) { old = _subs; _subs = []; if (resetKey) SubscribedKey = null; }
+            foreach (var s in old) s.Dispose();
+        }
     }
 }

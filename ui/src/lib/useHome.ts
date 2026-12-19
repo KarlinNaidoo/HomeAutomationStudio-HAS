@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useReducer, useState } from 'react'
+import { useCallback, useEffect, useReducer, useRef, useState } from 'react'
 import { api } from './api'
 import { emptyHome, homeReducer } from './homeState'
 import type { HomeEvent, StateValue } from './types'
@@ -15,6 +15,17 @@ export function useHome(url = defaultWsUrl()) {
   const refreshConfig = useCallback(() => {
     api.home().then((config) => dispatch({ type: 'config', config })).catch(() => {})
   }, [])
+  // Automation names for the activity feed ("Automation “Hallway light” ran", not its id).
+  const knownAutomations = useRef<Set<string>>(new Set())
+  const refreshAutomations = useCallback(() => {
+    api
+      .automations()
+      .then((rules) => {
+        knownAutomations.current = new Set(rules.map((r) => r.id))
+        dispatch({ type: 'automation_names', names: Object.fromEntries(rules.map((r) => [r.id, r.name || r.id])) })
+      })
+      .catch(() => {})
+  }, [])
 
   useEffect(() => {
     let socket: WebSocket | undefined
@@ -28,12 +39,18 @@ export function useHome(url = defaultWsUrl()) {
         retry = 0
         setStatus('live')
         refreshConfig()
+        refreshAutomations()
       }
       socket.onmessage = (msg) => {
         try {
           const evt = JSON.parse(msg.data) as HomeEvent
-          if (evt.type === 'home_config_changed') refreshConfig()
-          else dispatch(evt)
+          if (evt.type === 'home_config_changed') {
+            refreshConfig()
+            refreshAutomations()
+          } else {
+            if (evt.type === 'automation_triggered' && !knownAutomations.current.has(evt.automationId)) refreshAutomations()
+            dispatch(evt)
+          }
         } catch {
           /* ignore malformed frames */
         }
@@ -52,7 +69,7 @@ export function useHome(url = defaultWsUrl()) {
       clearInterval(expiry)
       socket?.close()
     }
-  }, [url, refreshConfig])
+  }, [url, refreshConfig, refreshAutomations])
 
   /** Sends a command and shows the new value immediately; it reverts if the device never confirms. */
   const command = useCallback((deviceId: string, capabilityId: string, value: StateValue) => {
@@ -63,7 +80,12 @@ export function useHome(url = defaultWsUrl()) {
     })
   }, [])
 
-  return { home, status, command, refreshConfig }
+  /** Drops a device the hub has forgotten (the hub may also announce it with device_removed). */
+  const removeDevice = useCallback((deviceId: string) => {
+    dispatch({ type: 'device_removed', deviceId, timestamp: new Date().toISOString() })
+  }, [])
+
+  return { home, status, command, refreshConfig, refreshAutomations, removeDevice }
 }
 
 function defaultWsUrl() {

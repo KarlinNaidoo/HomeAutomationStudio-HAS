@@ -9,6 +9,8 @@ public sealed class TestBroker : IAsyncDisposable
 {
     private MqttServer? _server;
     public int Port { get; }
+    /// <summary>When set and it returns true for a filter, the broker refuses that subscription.</summary>
+    public Func<string, bool>? RejectSubscription { get; set; }
 
     private TestBroker(int port) => Port = port;
 
@@ -29,6 +31,15 @@ public sealed class TestBroker : IAsyncDisposable
             .WithDefaultEndpointBoundIPV6Address(IPAddress.None) // CI containers often have no IPv6
             .Build();
         _server = factory.CreateMqttServer(options);
+        _server.InterceptingSubscriptionAsync += e =>
+        {
+            if (RejectSubscription?.Invoke(e.TopicFilter.Topic) == true)
+            {
+                e.ProcessSubscription = false;
+                e.Response.ReasonCode = MQTTnet.Protocol.MqttSubscribeReasonCode.UnspecifiedError;
+            }
+            return Task.CompletedTask;
+        };
         await _server.StartAsync();
     }
 

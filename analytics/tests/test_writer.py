@@ -53,3 +53,66 @@ async def test_bounded_buffer_drops_oldest():
     w.add([row(i) for i in range(150)])
     assert w.pending == 100 and w.dropped == 50
     await w.flush()
+
+
+class SlowStore(MemoryStore):
+    """Yields during write so concurrent flushes would interleave without a lock."""
+
+    def __init__(self):
+        super().__init__()
+        self.rows_written = 0
+
+    async def write(self, rows):
+        await asyncio.sleep(0.01)
+        self.rows_written += len(rows)
+        await super().write(rows)
+
+
+async def test_concurrent_flushes_write_each_row_once():
+    store = SlowStore()
+    w = BatchWriter(store, max_batch=10, max_delay=10)
+    w.add([row(i) for i in range(35)])
+    await asyncio.gather(w.flush(), w.flush(), w.flush())
+    assert store.rows_written == 35 and w.written == 35 and w.pending == 0
+
+
+async def test_rows_added_during_write_are_kept():
+    store = SlowStore()
+    w = BatchWriter(store, max_batch=10, max_delay=10)
+    w.add([row(i) for i in range(10)])
+    task = asyncio.create_task(w.flush())
+    await asyncio.sleep(0)  # flush is now awaiting the store
+    w.add([row(i) for i in range(10, 15)])
+    await task
+    await w.flush()
+    assert store.rows_written == 15 and w.pending == 0
+
+
+class PoisonStore(MemoryStore):
+    """Rejects any write containing a row with value 13."""
+
+    async def write(self, rows):
+        if any(r.value_num == 13 for r in rows):
+            raise ValueError("bad row")
+        await super().write(rows)
+
+
+async def test_poisoned_batch_is_split_and_bad_row_dropped():
+    w = BatchWriter(PoisonStore(), max_batch=10, max_delay=10, max_attempts=3)
+    w.add([row(i) for i in range(20)])
+    for _ in range(3):
+        await w.flush()
+    assert w.pending == 0
+    assert w.written == 19 and w.dropped == 1
+
+
+async def test_database_down_never_drops_rows_when_splitting():
+    store = FlakyStore()
+    w = BatchWriter(store, max_batch=10, max_delay=10, max_attempts=2)
+    w.add([row(i) for i in range(15)])
+    for _ in range(6):
+        await w.flush()
+    assert w.pending == 15 and w.dropped == 0
+    store.fail = False
+    await w.flush()
+    assert w.written == 15 and w.pending == 0

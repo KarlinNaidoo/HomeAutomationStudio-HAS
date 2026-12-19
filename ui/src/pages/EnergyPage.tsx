@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { api } from '../lib/api'
-import { formatMoney, formatPower, formatKwh } from '../lib/format'
+import { formatKwh, formatMoney, formatPower, monthlyEstimateKwh } from '../lib/format'
+import { labelWithTag } from '../lib/devices'
 import type { HomeState } from '../lib/homeState'
 import { Icon } from '../lib/icons'
 import { useHistory } from '../lib/useHistory'
@@ -40,6 +41,8 @@ export function EnergyPage({ home, onOpen }: { home: HomeState; onOpen: (id: str
   }, [summary])
 
   const periodKwh = totals.reduce((s, [, v]) => s + v, 0)
+  const monthlyKwh = monthlyEstimateKwh(totals)
+  const daysWithData = totals.filter(([, v]) => v > 0).length
   const currency = summary?.currency ?? home.config.settings.currency
   const tariff = summary?.tariffPerKwh ?? home.config.settings.tariffPerKwh
   const livePower = Object.values(home.devices).reduce((s, d) => s + (typeof d.state['energy_power:measurement'] === 'number' ? (d.state['energy_power:measurement'] as number) : 0), 0)
@@ -57,12 +60,17 @@ export function EnergyPage({ home, onOpen }: { home: HomeState; onOpen: (id: str
         <div>
           <span className="stat-label">Using right now</span>
           <span className="hero-value">{formatPower(livePower)}</span>
-          <span className="muted">{biggest && (biggest.powerW ?? 0) > 0 ? `Mostly ${biggest.name}` : 'Nothing big is running'}</span>
+          <span className="muted">{biggest && (biggest.powerW ?? 0) > 0 ? `Mostly ${meterName(home, biggest)}` : 'Nothing big is running'}</span>
         </div>
         <div className="hero-side">
           <StatTile icon="bolt" label="Today" value={formatKwh(summary?.todayKwh ?? 0)} sub={formatMoney(summary?.todayCost ?? 0, currency)} />
           <StatTile icon="clock" label={`Last ${days} days`} value={formatKwh(periodKwh)} sub={formatMoney(periodKwh * tariff, currency)} />
-          <StatTile icon="sparkle" label="Monthly estimate" value={formatMoney((periodKwh / Number(days)) * 30 * tariff, currency)} sub="at this rate" />
+          <StatTile
+            icon="sparkle"
+            label="Monthly estimate"
+            value={formatMoney(monthlyKwh * tariff, currency)}
+            sub={daysWithData > 0 ? `${formatKwh(monthlyKwh)} · from ${daysWithData} day${daysWithData === 1 ? '' : 's'} of data` : 'no data yet'}
+          />
         </div>
       </div>
 
@@ -88,7 +96,7 @@ export function EnergyPage({ home, onOpen }: { home: HomeState; onOpen: (id: str
             }))}
           />
         )}
-        {showTable && <DataTable valueLabel="kWh" rows={totals.map(([d, v]) => ({ label: d, value: `${v.toFixed(3)} kWh (${formatMoney(v * tariff, currency)})` }))} />}
+        {showTable && <DataTable valueLabel="kWh" rows={totals.map(([d, v]) => ({ label: d, value: `${formatKwh(v)} (${formatMoney(v * tariff, currency)})` }))} />}
       </section>
 
       <div className="grid-2">
@@ -98,6 +106,11 @@ export function EnergyPage({ home, onOpen }: { home: HomeState; onOpen: (id: str
       </div>
     </>
   )
+}
+
+/** The meter's name as the user knows it, tagged when two meters share a name. */
+function meterName(home: HomeState, meter: EnergySummary['meters'][number]): string {
+  return home.devices[meter.deviceId] ? labelWithTag(home, meter.deviceId) : (home.config.devices[meter.deviceId]?.name ?? meter.name)
 }
 
 function MeterCard({
@@ -121,13 +134,13 @@ function MeterCard({
       <div className="section-head">
         <button type="button" className="meter-title" onClick={() => onOpen(meter.deviceId)}>
           <Icon name="geyser" />
-          <h2>{home.config.devices[meter.deviceId]?.name ?? meter.name}</h2>
+          <h2>{meterName(home, meter)}</h2>
         </button>
         <span className="muted">
           {typeof live === 'number' ? formatPower(live) : '–'} now · {formatKwh(today)} ({formatMoney(today * tariff, currency)}) today
         </span>
       </div>
-      <LineChart points={points} label="Power" formatValue={formatPower} height={170} />
+      <LineChart points={points} label="Power" formatValue={formatPower} height={170} step />
     </section>
   )
 }

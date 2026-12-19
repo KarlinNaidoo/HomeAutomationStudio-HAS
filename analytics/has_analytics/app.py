@@ -77,7 +77,7 @@ def create_app(store: Store | None = None, nats_url: str | None = None, subject_
         return {"deviceId": device_id, "capability": capability, "points": await state["store"].history(device_id, capability, since, bucket)}
 
     @app.get("/energy/{device_id}")
-    async def energy(device_id: str, capability: str = "energy_total:measurement", hours: float = Query(24, gt=0)):
+    async def energy(device_id: str, capability: str = "energy_total:measurement", hours: float = Query(24, gt=0, le=24 * 366)):
         await state["writer"].flush()
         since = datetime.now(timezone.utc) - timedelta(hours=hours)
         kwh = await state["store"].energy_kwh(device_id, capability, since)

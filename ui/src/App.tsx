@@ -15,8 +15,16 @@ import { NetworkPage } from './pages/NetworkPage'
 const PAGES: Page[] = ['home', 'devices', 'energy', 'network', 'automations', 'activity', 'settings']
 
 export default function App() {
-  const { home, status, command } = useHome()
-  return <HomeView home={home} status={status} onCommand={(d, c, v) => void command(d, c, v).catch(() => {})} />
+  const { home, status, command, removeDevice, refreshAutomations } = useHome()
+  return (
+    <HomeView
+      home={home}
+      status={status}
+      onCommand={(d, c, v) => void command(d, c, v).catch(() => {})}
+      onDeviceForgotten={removeDevice}
+      onAutomationsChanged={refreshAutomations}
+    />
+  )
 }
 
 function pageFromHash(): Page {
@@ -24,7 +32,19 @@ function pageFromHash(): Page {
   return PAGES.includes(h) ? h : 'home'
 }
 
-export function HomeView({ home, status, onCommand }: { home: HomeState; status: LinkStatus; onCommand: (deviceId: string, capabilityId: string, value: StateValue) => void }) {
+export function HomeView({
+  home,
+  status,
+  onCommand,
+  onDeviceForgotten,
+  onAutomationsChanged,
+}: {
+  home: HomeState
+  status: LinkStatus
+  onCommand: (deviceId: string, capabilityId: string, value: StateValue) => void
+  onDeviceForgotten?: (deviceId: string) => void
+  onAutomationsChanged?: () => void
+}) {
   const [page, setPage] = useState<Page>(pageFromHash)
   const [openId, setOpenId] = useState<string | null>(null)
   const [theme, setTheme] = useState<'dark' | 'light'>(() => (localStorage.getItem('has-theme') as 'dark' | 'light') ?? 'dark')
@@ -38,6 +58,12 @@ export function HomeView({ home, status, onCommand }: { home: HomeState; status:
     window.addEventListener('hashchange', onHash)
     return () => window.removeEventListener('hashchange', onHash)
   }, [])
+
+  // A new page starts at the top, not wherever the last one was scrolled to.
+  useEffect(() => {
+    document.documentElement.scrollTop = 0
+    document.body.scrollTop = 0
+  }, [page])
 
   const navigate = (p: Page) => {
     window.location.hash = `#/${p}`
@@ -60,10 +86,10 @@ export function HomeView({ home, status, onCommand }: { home: HomeState; status:
       {page === 'devices' && <DevicesPage home={home} onOpen={setOpenId} />}
       {page === 'energy' && <EnergyPage home={home} onOpen={setOpenId} />}
       {page === 'network' && <NetworkPage home={home} onOpen={setOpenId} />}
-      {page === 'automations' && <AutomationsPage home={home} />}
+      {page === 'automations' && <AutomationsPage home={home} onChanged={onAutomationsChanged} />}
       {page === 'activity' && <ActivityPage home={home} onOpen={setOpenId} />}
       {page === 'settings' && <SettingsPage home={home} />}
-      {open && <DeviceDrawer home={home} device={open} onClose={() => setOpenId(null)} onCommand={onCommand} />}
+      {open && <DeviceDrawer home={home} device={open} onClose={() => setOpenId(null)} onCommand={onCommand} onForgotten={onDeviceForgotten} />}
     </Shell>
   )
 }
