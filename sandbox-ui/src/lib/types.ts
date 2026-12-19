@@ -25,7 +25,11 @@ export interface DeviceConfig {
   powered: boolean
   provisioned: boolean
   wifiSsid?: string | null
+  /** Redacted by the server: may be missing, "" or a mask. Never read it back; use hasWifiPassword. */
   wifiPassword?: string | null
+  hasWifiPassword?: boolean | null
+  /** Optional server hint: whether the stored credentials match the router. */
+  wifiMatchesRouter?: boolean | null
 }
 
 export interface DesignIssue { level: 'error' | 'warning' | 'info'; message: string; partId?: string | null }
@@ -94,7 +98,9 @@ export interface RoomView {
 
 export interface NetworkConfig {
   ssid: string
-  password: string
+  /** Redacted by the server: may be missing, "" or a mask. Never read it back; use hasPassword. */
+  password?: string | null
+  hasPassword?: boolean | null
   routerOn: boolean
   brokerReachable: boolean
   flaky: boolean
@@ -210,6 +216,8 @@ export interface StripPlan {
   brightnessCapPct?: number | null
   data: string
   dataFix: string
+  /** Strip copper resistance per metre (both rails), default 0.14. */
+  ohmPerM?: number
 }
 
 export interface SchematicPin { name: string; net: string; kind: 'power' | 'gnd' | 'signal' | 'out' }
@@ -244,4 +252,16 @@ export interface DesignCheck {
   circuit: CircuitPlan
   entities: { objectId: string; name: string; kind: string; unit?: string | null }[]
   config: string
+}
+
+/** Whether a password is set, tolerating every way the server may redact it. */
+export function passwordIsSet(value: string | null | undefined, flag: boolean | null | undefined) {
+  if (flag != null) return flag
+  return !!value
+}
+
+/** A password value the server sent in clear (not missing, empty or masked), or null. */
+export function readablePassword(value: string | null | undefined) {
+  if (!value || /^[*•x]+$/i.test(value) || /redacted|hidden/i.test(value)) return null
+  return value
 }

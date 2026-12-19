@@ -46,7 +46,7 @@ function PowerPlan({ plan, device }: { plan: CircuitPlan; device?: DeviceView })
               <div className="rail-body">
                 <div className="rail-head">
                   <strong>{r.label}</strong>
-                  <span className="muted small">{r.sourceRef} · {r.source}</span>
+                  <span className="muted small">{r.sourceRef ? `${r.sourceRef} · ` : ''}{r.source}</span>
                 </div>
                 <div className="power-bar" role="meter" aria-label={`${r.label} load`} aria-valuenow={r.peakA} aria-valuemax={r.capacityA}>
                   <span className={`peak ${over ? 'over' : ''}`} style={{ width: `${pct}%` }} />

@@ -5,15 +5,30 @@ namespace HomeAutomation.Sandbox.World;
 
 public sealed record DesignIssue(string Level, string Message, string? PartId = null);
 
-/// <summary>An entity the finished firmware will expose, derived from a wired part.</summary>
-public sealed record DesignedEntity(string ObjectId, string Name, PartConfig Part, PartSpec Spec, EntitySpec Entity);
+/// <summary>
+/// An entity the finished firmware will expose, derived from a wired part. <see cref="ObjectId"/> is what ESPHome derives
+/// from the entity name (and so what real hardware flashed with the generated YAML publishes); <see cref="Key"/> is the
+/// sandbox's own stable key (part id, or part id + entity key) used for readings.
+/// </summary>
+public sealed record DesignedEntity(string ObjectId, string Name, PartConfig Part, PartSpec Spec, EntitySpec Entity)
+{
+    public string Key { get; init; } = ObjectId;
+}
 
 public sealed record PowerBudget(int IdleMa, int PeakMa, int SupplyMa, string Summary);
 
 /// <summary>Electrical and firmware rules for a board + parts design: pins, buses, power, firmware support.</summary>
 public static class DeviceDesign
 {
-    public static IReadOnlyList<DesignedEntity> Entities(DeviceConfig d)
+    public static string Domain(EntityKind k) => k switch
+    {
+        EntityKind.Light => "light",
+        EntityKind.Switch => "switch",
+        EntityKind.Binary => "binary_sensor",
+        _ => "sensor",
+    };
+
+    private static List<DesignedEntity> RawEntities(DeviceConfig d)
     {
         var list = new List<DesignedEntity>();
         foreach (var p in d.Parts)
@@ -22,18 +37,69 @@ public static class DeviceDesign
             foreach (var e in spec.Entities)
             {
                 var single = spec.Entities.Count == 1;
-                var objectId = single ? p.Id : $"{p.Id}_{e.Key}";
+                var key = single ? p.Id : $"{p.Id}_{e.Key}";
                 var name = single || string.IsNullOrEmpty(e.Label) ? p.Name : $"{p.Name} {e.Label}";
-                list.Add(new DesignedEntity(objectId, name, p, spec, e));
+                var objectId = EsphomeObjectId(name);
+                list.Add(new DesignedEntity(objectId.Length == 0 ? key : objectId, name, p, spec, e) { Key = key });
             }
         }
         return list;
     }
 
-    public static double Option(PartConfig p, PartSpec spec, string key, double fallback = 0)
-        => p.Options.TryGetValue(key, out var v) ? v : spec.DefaultOptions.TryGetValue(key, out var dv) ? dv : fallback;
+    /// <summary>The entities, with object ids made unique per domain (ESPHome itself refuses duplicates; see <see cref="Validate"/>).</summary>
+    public static IReadOnlyList<DesignedEntity> Entities(DeviceConfig d)
+    {
+        var seen = new HashSet<string>();
+        var list = new List<DesignedEntity>();
+        foreach (var e in RawEntities(d))
+        {
+            var domain = Domain(e.Entity.Kind);
+            var id = e.ObjectId;
+            for (var i = 2; !seen.Add(domain + "/" + id); i++) id = $"{e.ObjectId}_{i}";
+            list.Add(id == e.ObjectId ? e : e with { ObjectId = id });
+        }
+        return list;
+    }
 
-    public static PowerBudget Power(DeviceConfig d)
+    /// <summary>ESPHome's object id rule: snake_case the name (lowercase, spaces to _) then replace anything outside [a-z0-9_-] (per UTF-8 byte) with _.</summary>
+    public static string EsphomeObjectId(string name)
+    {
+        var sb = new StringBuilder();
+        foreach (var b in Encoding.UTF8.GetBytes(name))
+        {
+            var c = (char)b;
+            if (c is >= 'A' and <= 'Z') c = (char)(c + 32);
+            sb.Append(c is >= 'a' and <= 'z' or >= '0' and <= '9' or '-' or '_' ? c : '_');
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>A valid ESPHome component id: starts with a letter, then [a-z0-9_].</summary>
+    public static string EsphomeId(string id)
+    {
+        var sb = new StringBuilder();
+        foreach (var ch in id.ToLowerInvariant()) sb.Append(ch is >= 'a' and <= 'z' or >= '0' and <= '9' or '_' ? ch : '_');
+        var s = sb.ToString();
+        return s.Length > 0 && char.IsAsciiLetterLower(s[0]) ? s : "id_" + s;
+    }
+
+    public static double Option(PartConfig p, PartSpec? spec, string key, double fallback = 0)
+        => p.Options.TryGetValue(key, out var v) ? v : spec is not null && spec.DefaultOptions.TryGetValue(key, out var dv) ? dv : fallback;
+
+    /// <summary>Pins without an internal pull-up: ESP32 GPIO34-39 (input only) and ESP8266 GPIO16.</summary>
+    public static bool NoInternalPullup(BoardSpec board, string pinName)
+    {
+        var pin = board.Pin(pinName)?.Name;
+        if (pin is null) return false;
+        if (board.Family == "esp8266") return pin == "GPIO16";
+        return board.Id == "esp32-devkit" && PinNumber(pin) is >= 34 and <= 39;
+    }
+
+    private static int PinNumber(string pin) => int.TryParse(pin.AsSpan(pin.StartsWith("GPIO", StringComparison.OrdinalIgnoreCase) ? 4 : 0), out var n) ? n : -1;
+
+    public static PowerBudget Power(DeviceConfig d) => Power(d, Circuit.Plan(d));
+
+    public static PowerBudget Power(DeviceConfig d, CircuitPlan plan)
     {
         var board = Catalog.Board(d.Board);
         double idle = board?.IdleMa ?? 100, peak = idle + 140; // Wi-Fi TX bursts
@@ -42,9 +108,9 @@ public static class DeviceDesign
             if (Catalog.Part(p.Part) is not { } spec) continue;
             if (spec.Interface == PartInterface.LedStrip)
             {
-                var leds = Option(p, spec, "leds", 60);
+                var leds = Circuit.StripLeds(p, spec);
                 idle += leds * 1.0;
-                peak += leds * 60.0;
+                peak += leds * Circuit.StripSpec(spec.Id).PixelA * 1000;
             }
             else if (spec.Interface == PartInterface.Relay)
             {
@@ -56,14 +122,13 @@ public static class DeviceDesign
                 peak += spec.ActiveMa;
             }
         }
-        var plan = Circuit.Plan(d);
         var src = plan.Rails.FirstOrDefault(r => r.Id == "src");
         if (src is not null && board?.IsProduct != true)
         {
-            var srcMa = src.PeakA * 1000;
-            return new PowerBudget((int)idle, (int)peak, d.SupplyMa, srcMa > d.SupplyMa
-                ? $"Peak {src.PeakA:0.00} A from the {plan.Supply} is more than it can give: expect brownout resets at full brightness."
-                : $"Peak {src.PeakA:0.00} A of {d.SupplyMa / 1000.0:0.0} A from the {plan.Supply}.");
+            var capMa = src.CapacityA * 1000;
+            return new PowerBudget((int)idle, (int)peak, d.SupplyMa, src.PeakA * 1000 > capMa
+                ? $"Peak {src.PeakA:0.00} A from the {plan.Supply} is more than it can give ({src.CapacityA:0.0#} A): expect brownout resets at full brightness."
+                : $"Peak {src.PeakA:0.00} A of {src.CapacityA:0.0#} A from the {plan.Supply}.");
         }
         var summary = peak > d.SupplyMa
             ? $"Peak {peak / 1000:0.00} A is more than the {d.SupplyMa / 1000.0:0.0} A supply: expect brownout resets at full brightness."
@@ -71,14 +136,20 @@ public static class DeviceDesign
         return new PowerBudget((int)idle, (int)peak, d.SupplyMa, summary);
     }
 
-    public static IReadOnlyList<DesignIssue> Validate(DeviceConfig d)
+    public static IReadOnlyList<DesignIssue> Validate(DeviceConfig d) => Validate(d, Circuit.Plan(d));
+
+    public static IReadOnlyList<DesignIssue> Validate(DeviceConfig d, CircuitPlan plan)
     {
         var issues = new List<DesignIssue>();
         var board = Catalog.Board(d.Board);
         if (board is null) return [new("error", $"Unknown board '{d.Board}'.")];
         if (!board.Firmwares.Contains(d.Firmware))
             issues.Add(new("error", $"{board.Name} can't run {FirmwareName(d.Firmware)}. Supported: {string.Join(", ", board.Firmwares.Select(FirmwareName))}."));
-        if (board.IsProduct) return issues;
+        if (board.IsProduct)
+        {
+            issues.AddRange(plan.Issues);
+            return issues;
+        }
 
         var used = new Dictionary<string, List<(PartConfig Part, PartSpec Spec, string Role)>>(StringComparer.OrdinalIgnoreCase);
         var i2cAddresses = new Dictionary<int, PartConfig>();
@@ -126,8 +197,23 @@ public static class DeviceDesign
                 if (pin.Has(PinFlags.Usb)) issues.Add(new("warning", $"{p.Name}: {pin.Name} is {pin.Note}; you lose USB flashing and logs.", p.Id));
                 if (pin.Has(PinFlags.Uart0)) issues.Add(new("warning", $"{p.Name}: {pin.Name} is {pin.Note}; set logger baud_rate: 0.", p.Id));
                 if (pin.Has(PinFlags.OnboardLed)) issues.Add(new("info", $"{p.Name}: {pin.Name} also drives the {pin.Note}.", p.Id));
-                if (pin.Has(PinFlags.Input) && !pin.Has(PinFlags.Output) && spec.Interface is PartInterface.Gpio && role == "in" && board.Family == "esp32")
-                    issues.Add(new("warning", $"{p.Name}: {pin.Name} has no internal pull-up; add a 10 k resistor to 3.3 V.", p.Id));
+                var pulledUpInput = spec.Id is "reed" or "button";
+                if (pulledUpInput && NoInternalPullup(board, pin.Name))
+                    issues.Add(new("warning", $"{p.Name}: {pin.Name} has no internal pull-up; add a 10 k resistor to 3.3 V (the plan and BOM include it).", p.Id));
+
+                // ESP8266 boot pins: GPIO15 has a 10 k pull-down and must be low at reset.
+                if (board.Family == "esp8266" && pin.Name == "GPIO15")
+                {
+                    if (spec.Id is "reed" or "button" or "dht22" or "ds18b20")
+                        issues.Add(new("error", $"{p.Name}: GPIO15 must be low at boot (10 k pull-down on the board). A pulled-up input or a button to GND holds it in the wrong state and the board won't boot. Use another pin.", p.Id));
+                    if (spec.Interface == PartInterface.Relay)
+                        issues.Add(new("error", $"{p.Name}: active-low relay modules pull their input high, which holds GPIO15 high at boot and stops the ESP8266 booting. Use another pin.", p.Id));
+                }
+                // Classic ESP32 pins that toggle or carry PWM/UART output during boot.
+                if (board.Id == "esp32-devkit" && spec.Interface == PartInterface.Relay && PinNumber(pin.Name) is 1 or 3 or 5 or 14 or 15)
+                    issues.Add(new("warning", $"{p.Name}: {pin.Name} toggles during boot, so the relay clicks on briefly at every reset. Use a pin such as GPIO16-19, 21-23, 25-27 or 32-33.", p.Id));
+                if (spec.Interface == PartInterface.LedStrip && board.Family == "esp8266" && pin.Name is not ("GPIO2" or "GPIO3"))
+                    issues.Add(new("error", $"{p.Name}: on the ESP8266 an addressable strip needs GPIO2 (UART1 method) or GPIO3 (DMA method) for glitch-free timing with Wi-Fi on.", p.Id));
             }
 
             if (spec.I2cAddress is { } addr)
@@ -161,7 +247,11 @@ public static class DeviceDesign
                 issues.Add(new("error", $"{pin} is wired to {string.Join(" and ", users.Select(u => $"{u.Part.Name} ({u.Role})").Distinct())}.", users[0].Part.Id));
         }
 
-        issues.AddRange(Circuit.Plan(d).Issues);
+        if (d.Firmware == "esphome")
+            foreach (var dup in RawEntities(d).GroupBy(e => (Domain(e.Entity.Kind), e.ObjectId)).Where(g => g.Count() > 1))
+                issues.Add(new("error", $"{string.Join(" and ", dup.Select(e => $"'{e.Name}'").Distinct())} would all get the ESPHome object id '{dup.Key.ObjectId}'; ESPHome won't compile that. Rename one.", dup.First().Part.Id));
+
+        issues.AddRange(plan.Issues);
         if (d.Firmware == "esphome" && !d.Parts.Any(p => Catalog.Part(p.Part)?.Entities.Count > 0))
             issues.Add(new("info", "This device has no entities yet; the hub will see nothing to control."));
         return issues;
@@ -175,6 +265,13 @@ public static class DeviceDesign
         _ => fw,
     };
 
+    /// <summary>A YAML double-quoted scalar.</summary>
+    private static string Q(string s) => "\"" + OneLine(s).Replace("\\", "\\\\", StringComparison.Ordinal).Replace("\"", "\\\"", StringComparison.Ordinal) + "\"";
+
+    private static string OneLine(string s) => s.Replace('\r', ' ').Replace('\n', ' ');
+
+    private static string Num(double v) => v.ToString(CultureInfo.InvariantCulture);
+
     /// <summary>The config to flash: ESPHome YAML, Tasmota console commands or the Pi agent's config.</summary>
     public static string FirmwareConfig(DeviceConfig d, NetworkConfig net)
     {
@@ -183,33 +280,38 @@ public static class DeviceDesign
         var sb = new StringBuilder();
         if (d.Firmware == "tasmota")
         {
-            sb.AppendLine($"# Tasmota console commands for {d.Name} ({board?.Name})");
+            sb.AppendLine($"# Tasmota console commands for {OneLine(d.Name)} ({board?.Name})");
             sb.AppendLine("# Flash Tasmota, join its tasmota-XXXX hotspot, set Wi-Fi, then paste into Console:");
-            sb.AppendLine($"Backlog SSID1 {net.Ssid}; Password1 <wifi password>; MqttHost <hub IP>; MqttPort 1883; Topic {node}; DeviceName {d.Name}; FriendlyName1 {d.Name}; SetOption19 0; TelePeriod 10");
+            sb.AppendLine($"Backlog SSID1 {OneLine(net.Ssid)}; Password1 <wifi password>; MqttHost <hub IP>; MqttPort 1883; Topic {node}; DeviceName {OneLine(d.Name)}; FriendlyName1 {OneLine(d.Name)}; SetOption19 0; TelePeriod 10");
             return sb.ToString();
         }
         if (d.Firmware == "pi-agent")
         {
-            sb.AppendLine($"# /etc/has-agent/config.yaml for {d.Name} ({board?.Name})");
+            sb.AppendLine($"# /etc/has-agent/config.yaml for {OneLine(d.Name)} ({board?.Name})");
             sb.AppendLine($"node: {node}");
             sb.AppendLine("mqtt:\n  broker: <hub IP>\n  port: 1883\n  discovery_prefix: homeassistant");
             sb.AppendLine("entities:");
             foreach (var p in d.Parts)
             {
                 var spec = Catalog.Part(p.Part);
-                sb.AppendLine($"  - id: {p.Id}\n    part: {p.Part}\n    name: {p.Name}");
-                foreach (var (role, pin) in p.Pins) sb.AppendLine($"    {role}: {pin}");
+                sb.AppendLine($"  - id: {EsphomeId(p.Id)}\n    part: {p.Part}\n    name: {Q(p.Name)}");
+                foreach (var (role, pin) in p.Pins) sb.AppendLine($"    {role}: {Q(pin)}");
                 if (spec?.I2cAddress is { } a) sb.AppendLine($"    address: 0x{a:X2}");
             }
             return sb.ToString();
         }
 
         var family = board?.Family ?? "esp32";
-        sb.AppendLine($"# ESPHome config generated by the HAS sandbox for {d.Name}.");
+        var entityNames = Entities(d).ToDictionary(e => e.Key, e => e.Name);
+        string Name(PartConfig p, string? key = null) => Q(entityNames.GetValueOrDefault(key is null ? p.Id : $"{p.Id}_{key}") ?? p.Name);
+        string Pin(PartConfig p, string role) => OneLine(p.Pins.GetValueOrDefault(role) ?? "");
+
+        sb.AppendLine($"# ESPHome config generated by the HAS sandbox for {OneLine(d.Name)}.");
         sb.AppendLine("# Flash with: esphome run " + node + ".yaml");
+        sb.AppendLine("# Entity names below give the same MQTT object ids the sandbox device published, so the hub sees the same entities.");
         sb.AppendLine("esphome:");
         sb.AppendLine($"  name: {node}");
-        sb.AppendLine($"  friendly_name: {d.Name}");
+        sb.AppendLine($"  friendly_name: {Q(d.Name)}");
         sb.AppendLine();
         if (family == "esp8266")
             sb.AppendLine($"esp8266:\n  board: {board?.PlatformBoard}");
@@ -226,17 +328,24 @@ public static class DeviceDesign
         var parts = d.Parts.Select(p => (Part: p, Spec: Catalog.Part(p.Part))).Where(x => x.Spec is not null).Select(x => (x.Part, Spec: x.Spec!)).ToList();
         var i2c = parts.FirstOrDefault(x => x.Spec.Interface == PartInterface.I2c);
         if (i2c.Part is not null)
-            sb.AppendLine($"i2c:\n  sda: {i2c.Part.Pins.GetValueOrDefault("sda")}\n  scl: {i2c.Part.Pins.GetValueOrDefault("scl")}\n  scan: true\n");
-        var ow = parts.Where(x => x.Spec.Interface == PartInterface.OneWire).Select(x => x.Part.Pins.GetValueOrDefault("data")).Distinct().ToList();
-        if (ow.Count > 0)
+            sb.AppendLine($"i2c:\n  sda: {Pin(i2c.Part, "sda")}\n  scl: {Pin(i2c.Part, "scl")}\n  scan: true\n");
+        var oneWire = parts.Where(x => x.Spec.Interface == PartInterface.OneWire).GroupBy(x => Pin(x.Part, "data")).ToList();
+        if (oneWire.Count > 0)
         {
             sb.AppendLine("one_wire:");
-            foreach (var pin in ow) sb.AppendLine($"  - platform: gpio\n    pin: {pin}");
+            foreach (var bus in oneWire) sb.AppendLine($"  - platform: gpio\n    pin: {bus.Key}\n    id: {EsphomeId("ow_" + bus.Key)}");
             sb.AppendLine();
         }
         var uart = parts.FirstOrDefault(x => x.Spec.Interface == PartInterface.Uart);
         if (uart.Part is not null)
-            sb.AppendLine($"uart:\n  tx_pin: {uart.Part.Pins.GetValueOrDefault("tx")}\n  rx_pin: {uart.Part.Pins.GetValueOrDefault("rx")}\n  baud_rate: 256000\n  parity: NONE\n  stop_bits: 1\n\nld2410:\n");
+            sb.AppendLine($"uart:\n  tx_pin: {Pin(uart.Part, "tx")}\n  rx_pin: {Pin(uart.Part, "rx")}\n  baud_rate: 256000\n  parity: NONE\n  stop_bits: 1\n\nld2410:\n");
+
+        string InputPin(PartConfig p, string role, bool inverted)
+        {
+            var pin = Pin(p, role);
+            var noPullup = board is not null && NoInternalPullup(board, pin);
+            return $"    pin:\n      number: {pin}\n      mode: {(noPullup ? "INPUT   # no internal pull-up on " + pin + ": fit a 10 k resistor to 3.3 V" : "INPUT_PULLUP")}" + (inverted ? "\n      inverted: true" : "");
+        }
 
         var sensors = new StringBuilder();
         var binaries = new StringBuilder();
@@ -245,56 +354,75 @@ public static class DeviceDesign
         var firstOutput = parts.FirstOrDefault(x => x.Spec.Interface is PartInterface.LedStrip or PartInterface.Relay).Part?.Id;
         foreach (var (p, spec) in parts)
         {
-            var interval = Option(p, spec, "interval", 10);
+            var interval = Num(Math.Clamp(Option(p, spec, "interval", 10), 1, 86400));
             switch (spec.Id)
             {
                 case "dht22":
-                    sensors.AppendLine($"  - platform: dht\n    model: AM2302\n    pin: {p.Pins.GetValueOrDefault("data")}\n    temperature:\n      name: {p.Name} Temperature\n    humidity:\n      name: {p.Name} Humidity\n    update_interval: {interval}s");
+                    sensors.AppendLine($"  - platform: dht\n    model: AM2302\n    pin: {Pin(p, "data")}\n    temperature:\n      name: {Name(p, "temperature")}\n    humidity:\n      name: {Name(p, "humidity")}\n    update_interval: {interval}s");
                     break;
                 case "sht40":
-                    sensors.AppendLine($"  - platform: sht4x\n    temperature:\n      name: {p.Name} Temperature\n    humidity:\n      name: {p.Name} Humidity\n    update_interval: {interval}s");
+                    sensors.AppendLine($"  - platform: sht4x\n    temperature:\n      name: {Name(p, "temperature")}\n    humidity:\n      name: {Name(p, "humidity")}\n    update_interval: {interval}s");
                     break;
                 case "bme280":
-                    sensors.AppendLine($"  - platform: bme280_i2c\n    address: 0x76\n    temperature:\n      name: {p.Name} Temperature\n    humidity:\n      name: {p.Name} Humidity\n    pressure:\n      name: {p.Name} Pressure\n    update_interval: {interval}s");
+                    sensors.AppendLine($"  - platform: bme280_i2c\n    address: 0x76\n    temperature:\n      name: {Name(p, "temperature")}\n    humidity:\n      name: {Name(p, "humidity")}\n    pressure:\n      name: {Name(p, "pressure")}\n    update_interval: {interval}s");
                     break;
                 case "ds18b20":
-                    sensors.AppendLine($"  - platform: dallas_temp\n    name: {p.Name} Temperature\n    resolution: 12\n    update_interval: {interval}s");
+                    var bus = oneWire.First(g => g.Key == Pin(p, "data"));
+                    sensors.Append($"  - platform: dallas_temp\n    name: {Name(p)}\n");
+                    if (oneWire.Count > 1) sensors.Append($"    one_wire_id: {EsphomeId("ow_" + bus.Key)}\n");
+                    if (bus.Count() > 1)
+                        sensors.Append("    # Several sensors share this bus: copy each one's 64-bit address from the boot log (one_wire scan).\n    address: 0x0000000000000000   # placeholder, replace\n");
+                    sensors.AppendLine($"    resolution: 12\n    update_interval: {interval}s");
                     break;
                 case "bh1750":
-                    sensors.AppendLine($"  - platform: bh1750\n    name: {p.Name} Illuminance\n    address: 0x23\n    update_interval: {interval}s");
+                    sensors.AppendLine($"  - platform: bh1750\n    name: {Name(p)}\n    address: 0x23\n    update_interval: {interval}s");
                     break;
                 case "soil":
-                    sensors.AppendLine($"  - platform: adc\n    pin: {p.Pins.GetValueOrDefault("aout")}\n    name: {p.Name} Soil moisture\n    unit_of_measurement: \"%\"\n    attenuation: 12db\n    filters:\n      - calibrate_linear:\n          - 2.80 -> 0.0   # dry, in air\n          - 1.20 -> 100.0 # in water\n    update_interval: {interval}s");
+                    var adc = family == "esp8266"
+                        ? "    filters:\n      - multiply: 3.2   # D1 mini A0 divider: the ADC reads 0-1 V for 0-3.2 V at the pin\n"
+                        : "    attenuation: 12db\n    filters:\n";
+                    sensors.AppendLine($"  - platform: adc\n    pin: {Pin(p, "aout")}\n    name: {Name(p)}\n    unit_of_measurement: \"%\"\n{adc}      - calibrate_linear:\n          - 2.80 -> 0.0   # dry, in air\n          - 1.20 -> 100.0 # in water\n    update_interval: {interval}s");
                     break;
                 case "wifi-signal":
-                    sensors.AppendLine($"  - platform: wifi_signal\n    name: {p.Name}\n    update_interval: 60s");
+                    sensors.AppendLine($"  - platform: wifi_signal\n    name: {Name(p)}\n    update_interval: 60s");
                     break;
                 case "uptime":
-                    sensors.AppendLine($"  - platform: uptime\n    name: {p.Name}");
+                    sensors.AppendLine($"  - platform: uptime\n    name: {Name(p)}");
                     break;
                 case "hlw8012":
                     var relay = parts.FirstOrDefault(x => x.Spec.Interface == PartInterface.Relay).Part;
-                    sensors.AppendLine($"  - platform: hlw8012\n    sel_pin:\n      number: {p.Pins.GetValueOrDefault("sel")}\n      inverted: true\n    cf_pin: {p.Pins.GetValueOrDefault("cf")}\n    cf1_pin: {p.Pins.GetValueOrDefault("cf1")}\n    power:\n      name: {p.Name} Power\n    voltage:\n      name: {p.Name} Voltage\n    current:\n      name: {p.Name} Current\n    energy:\n      name: {p.Name} Energy\n    update_interval: {interval}s   # measures {relay?.Name ?? "the relay"}");
+                    sensors.AppendLine($"  - platform: hlw8012\n    sel_pin:\n      number: {Pin(p, "sel")}\n      inverted: true\n    cf_pin: {Pin(p, "cf")}\n    cf1_pin: {Pin(p, "cf1")}\n    power:\n      name: {Name(p, "power")}\n    voltage:\n      name: {Name(p, "voltage")}\n    current:\n      name: {Name(p, "current")}\n    energy:\n      name: {Name(p, "energy")}\n    update_interval: {interval}s   # measures {OneLine(relay?.Name ?? "the relay")}");
                     break;
                 case "hc-sr501":
                 case "am312":
-                    binaries.AppendLine($"  - platform: gpio\n    pin: {p.Pins.GetValueOrDefault("out")}\n    name: {p.Name}\n    device_class: motion");
+                    binaries.AppendLine($"  - platform: gpio\n    pin: {Pin(p, "out")}\n    name: {Name(p)}\n    device_class: motion");
                     break;
                 case "ld2410":
-                    binaries.AppendLine($"  - platform: ld2410\n    has_target:\n      name: {p.Name}");
+                    binaries.AppendLine($"  - platform: ld2410\n    has_target:\n      name: {Name(p)}");
                     break;
                 case "reed":
-                    binaries.AppendLine($"  - platform: gpio\n    pin:\n      number: {p.Pins.GetValueOrDefault("in")}\n      mode: INPUT_PULLUP\n    name: {p.Name}\n    device_class: door");
+                    binaries.AppendLine($"  - platform: gpio\n{InputPin(p, "in", false)}\n    name: {Name(p)}\n    device_class: door");
                     break;
                 case "button":
-                    binaries.AppendLine($"  - platform: gpio\n    pin:\n      number: {p.Pins.GetValueOrDefault("in")}\n      mode: INPUT_PULLUP\n      inverted: true\n    name: {p.Name}\n    internal: true\n    on_press:\n      - {(parts.Any(x => x.Part.Id == firstOutput && x.Spec.Interface == PartInterface.LedStrip) ? "light" : "switch")}.toggle: {firstOutput ?? "none"}");
+                    var toggles = firstOutput is null ? null : $"{(parts.Any(x => x.Part.Id == firstOutput && x.Spec.Interface == PartInterface.LedStrip) ? "light" : "switch")}.toggle: {EsphomeId(firstOutput)}";
+                    binaries.AppendLine($"  - platform: gpio\n{InputPin(p, "in", true)}\n    name: {Name(p)}\n    internal: true" + (toggles is null ? "   # nothing to toggle yet" : $"\n    on_press:\n      - {toggles}"));
                     break;
                 case "ws2812b":
-                    var platform = family == "esp8266" ? "neopixelbus\n    variant: WS2812\n    method: ESP8266_UART1" : family == "rpi" ? "rpi_ws281x" : "esp32_rmt_led_strip\n    chipset: WS2812\n    rgb_order: GRB";
-                    lights.AppendLine($"  - platform: {platform}\n    id: {p.Id}\n    name: {p.Name}\n    pin: {p.Pins.GetValueOrDefault("data")}\n    num_leds: {Option(p, spec, "leds", 60).ToString(CultureInfo.InvariantCulture)}\n    restore_mode: RESTORE_DEFAULT_OFF\n    effects:\n      - addressable_rainbow:\n          name: Rainbow\n      - addressable_color_wipe:\n          name: Color Wipe\n      - addressable_twinkle:\n          name: Twinkle");
+                case "ws2815":
+                    var dataPin = Pin(p, "data");
+                    string platform;
+                    if (family == "esp8266")
+                    {
+                        var method = dataPin.Equals("GPIO2", StringComparison.OrdinalIgnoreCase) ? "\n    method:\n      type: esp8266_uart\n      bus: 1"
+                            : dataPin.Equals("GPIO3", StringComparison.OrdinalIgnoreCase) ? "\n    method:\n      type: esp8266_dma"
+                            : "\n    # Unsupported pin: on the ESP8266 use GPIO2 (UART1) or GPIO3 (DMA).";
+                        platform = $"neopixelbus\n    type: GRB\n    variant: WS2812{method}";
+                    }
+                    else platform = "esp32_rmt_led_strip\n    chipset: WS2812\n    rgb_order: GRB";
+                    lights.AppendLine($"  - platform: {platform}\n    id: {EsphomeId(p.Id)}\n    name: {Name(p)}\n    pin: {dataPin}\n    num_leds: {Num(Circuit.StripLeds(p, spec))}\n    restore_mode: RESTORE_DEFAULT_OFF\n    effects:\n      - addressable_rainbow:\n          name: Rainbow\n      - addressable_color_wipe:\n          name: Color Wipe\n      - addressable_twinkle:\n          name: Twinkle");
                     break;
                 case "relay":
-                    switches.AppendLine($"  - platform: gpio\n    id: {p.Id}\n    name: {p.Name}\n    pin:\n      number: {p.Pins.GetValueOrDefault("in")}\n      inverted: true\n    restore_mode: RESTORE_DEFAULT_OFF   # drives: {p.Drives ?? "appliance"}, {Option(p, spec, "loadWatts", 60).ToString(CultureInfo.InvariantCulture)} W");
+                    switches.AppendLine($"  - platform: gpio\n    id: {EsphomeId(p.Id)}\n    name: {Name(p)}\n    pin:\n      number: {Pin(p, "in")}\n      inverted: true\n    restore_mode: RESTORE_DEFAULT_OFF   # drives: {OneLine(p.Drives ?? "appliance")}, {Num(Option(p, spec, "loadWatts", 60))} W");
                     break;
             }
         }
@@ -312,7 +440,9 @@ public static class DeviceDesign
             sb.Append(char.IsAsciiLetterOrDigit(ch) ? ch : '-');
         var s = sb.ToString().Trim('-');
         while (s.Contains("--", StringComparison.Ordinal)) s = s.Replace("--", "-", StringComparison.Ordinal);
-        return d.Firmware == "tasmota" ? s.Replace('-', '_') : (s.Length == 0 ? "node" : s);
+        // A name with no letters or digits still needs a usable node name / topic.
+        if (s.Length == 0) return $"device-{(d.Mac.Length >= 4 ? d.Mac[^4..].ToLowerInvariant() : "0000")}";
+        return d.Firmware == "tasmota" ? s.Replace('-', '_') : s;
     }
 
     public static string Slug(string name)

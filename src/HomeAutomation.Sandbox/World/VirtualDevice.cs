@@ -1,9 +1,14 @@
 using System.Globalization;
+using System.Text.Json;
+using System.Threading.Channels;
 using HomeAutomation.Simulator;
 
 namespace HomeAutomation.Sandbox.World;
 
 public enum Stage { Off, Booting, Provisioning, WifiScanning, WifiConnecting, WifiFailed, Dhcp, Mdns, MqttConnecting, MqttFailed, Online }
+
+/// <summary>Everything derived from a device's design, computed once per configuration.</summary>
+public sealed record DesignCache(string Key, CircuitPlan Plan, IReadOnlyList<DesignIssue> Issues, PowerBudget Power, IReadOnlyList<DesignedEntity> Entities);
 
 /// <summary>What the hub made of this device (filled by <see cref="HubProbe"/>).</summary>
 public sealed record HubView(bool Discovered, bool Online, int Capabilities, int StoredPoints, string? StoredCapability, DateTimeOffset? LastSeen, Dictionary<string, object?>? State);
@@ -18,15 +23,22 @@ public sealed class VirtualDevice : IAsyncDisposable
     private readonly SandboxWorld _world;
     private readonly Random _rng;
     private readonly object _logLock = new();
+    // Guards state the life-cycle thread changes while the world tick or a snapshot reads it.
+    private readonly object _stateLock = new();
     private readonly LinkedList<string> _serial = new();
     private readonly Dictionary<string, SensorChannel> _channels = new();
+    private readonly HashSet<Stage> _reached = [];
     private readonly CancellationTokenSource _cts = new();
+    // MQTT work the tick and the API queue for this device; sent by a pump outside the world lock.
+    private readonly Channel<Func<Task>> _outbox = Channel.CreateUnbounded<Func<Task>>(new UnboundedChannelOptions { SingleReader = true });
+    private int _queued;
     private Task? _runner;
+    private Task? _pump;
     private volatile bool _rebootRequested;
     private volatile bool _mqttLost;
-    private string? _brownoutReason;
+    private volatile string? _brownoutReason;
     private DateTimeOffset _lastTele = DateTimeOffset.MinValue;
-    private double _energyKwh;
+    private volatile DesignCache? _design;
 
     public VirtualDevice(DeviceConfig config, SandboxWorld world)
     {
@@ -50,10 +62,58 @@ public sealed class VirtualDevice : IAsyncDisposable
     /// <summary>Live rail loads and LED-strip end voltages (ESP/Pi builds only).</summary>
     public CircuitLive? Circuit { get; private set; }
     public HubView? Hub { get; set; }
+    /// <summary>Contact states by part id. Changed and read under the world lock.</summary>
     public Dictionary<string, bool> Contacts { get; } = new();
-    /// <summary>Last value each entity reported (for the sandbox UI).</summary>
+    /// <summary>Last value each entity reported, by entity key (for the sandbox UI). Changed and read under the world lock.</summary>
     public Dictionary<string, object?> Readings { get; } = new();
-    public HashSet<Stage> Reached { get; } = [];
+
+    /// <summary>Life-cycle stages reached since the last boot (a copy).</summary>
+    public IReadOnlyList<Stage> ReachedStages()
+    {
+        lock (_stateLock) return _reached.ToList();
+    }
+
+    /// <summary>Plan, validation, power budget and entities for the current configuration (cached until it changes).</summary>
+    public DesignCache Design
+    {
+        get
+        {
+            var c = Config;
+            var key = JsonSerializer.Serialize(new { c.Board, c.Firmware, c.Name, c.Mac, c.Parts, c.SupplyMa, c.SupplyVolts, c.SupplyKind });
+            var cached = _design;
+            if (cached is not null && cached.Key == key) return cached;
+            var plan = World.Circuit.Plan(c);
+            var fresh = new DesignCache(key, plan, DeviceDesign.Validate(c, plan), DeviceDesign.Power(c, plan), DeviceDesign.Entities(c));
+            _design = fresh;
+            return fresh;
+        }
+    }
+
+    /// <summary>The MQTT object id of a part's (first) entity.</summary>
+    private string ObjId(PartConfig p) => Design.Entities.FirstOrDefault(e => e.Part.Id == p.Id)?.ObjectId ?? p.Id;
+
+    /// <summary>Queues MQTT work for this device. Droppable work (sensor values) is skipped when the broker can't keep up.</summary>
+    public void Enqueue(Func<Task> work, bool droppable = false)
+    {
+        if (droppable && Volatile.Read(ref _queued) > 256) return;
+        Interlocked.Increment(ref _queued);
+        if (!_outbox.Writer.TryWrite(work)) Interlocked.Decrement(ref _queued);
+    }
+
+    private async Task PumpAsync(CancellationToken ct)
+    {
+        try
+        {
+            await foreach (var work in _outbox.Reader.ReadAllAsync(ct).ConfigureAwait(false))
+            {
+                Interlocked.Decrement(ref _queued);
+                try { await work().WaitAsync(TimeSpan.FromSeconds(10), ct).ConfigureAwait(false); }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                catch (Exception) { /* broker gone or slow: the firmware's own reconnect logic deals with it */ }
+            }
+        }
+        catch (OperationCanceledException) { }
+    }
 
     public string NodeName => DeviceDesign.NodeName(Config);
     public string MacColon => string.Join(":", Enumerable.Range(0, 6).Select(i => Config.Mac.Substring(i * 2, 2)));
@@ -77,7 +137,11 @@ public sealed class VirtualDevice : IAsyncDisposable
         _world.OnSerial(Config.Id, line);
     }
 
-    public void Start() => _runner = Task.Run(() => RunAsync(_cts.Token));
+    public void Start()
+    {
+        _pump = Task.Run(() => PumpAsync(_cts.Token));
+        _runner = Task.Run(() => RunAsync(_cts.Token));
+    }
 
     public void Reboot() => _rebootRequested = true;
 
@@ -100,7 +164,7 @@ public sealed class VirtualDevice : IAsyncDisposable
     {
         Stage = s;
         StageDetail = detail;
-        Reached.Add(s);
+        lock (_stateLock) _reached.Add(s);
     }
 
     private async Task RunAsync(CancellationToken ct)
@@ -113,7 +177,7 @@ public sealed class VirtualDevice : IAsyncDisposable
                 {
                     await ShutdownAsync(powerCut: true).ConfigureAwait(false);
                     SetStage(Stage.Off, "No power");
-                    Reached.Clear();
+                    lock (_stateLock) _reached.Clear();
                     while (!Config.Powered && !ct.IsCancellationRequested) await Task.Delay(100, ct).ConfigureAwait(false);
                     continue;
                 }
@@ -121,7 +185,7 @@ public sealed class VirtualDevice : IAsyncDisposable
                 _rebootRequested = false;
                 _brownoutReason = null;
                 await ShutdownAsync(powerCut: true).ConfigureAwait(false);
-                Reached.Clear();
+                lock (_stateLock) _reached.Clear();
                 await LifeAsync(reason, ct).ConfigureAwait(false);
             }
         }
@@ -135,14 +199,14 @@ public sealed class VirtualDevice : IAsyncDisposable
         BootedAt = DateTimeOffset.UtcNow;
         OnlineSince = null;
         Ip = null;
-        _channels.Clear();
+        lock (_stateLock) _channels.Clear();
         if (resetReason == "BROWNOUT_RST") { Print(""); Print("Brownout detector was triggered"); Print(""); }
         foreach (var line in BootLog(resetReason))
         {
             Print(line);
             if (!await WaitAsync(0.06, ct)) return;
         }
-        CreateFirmware();
+        await CreateFirmwareAsync().ConfigureAwait(false);
         foreach (var line in SetupLog()) { Print(line); if (!await WaitAsync(0.05, ct)) return; }
 
         // Improv / onboarding: a board fresh out of the box has no Wi-Fi credentials.
@@ -193,7 +257,14 @@ public sealed class VirtualDevice : IAsyncDisposable
 
         SetStage(Stage.Dhcp);
         if (!await WaitAsync(0.4, ct)) return;
-        Ip = _world.Lease(Config.Mac);
+        var lease = _world.Lease(Config.Mac);
+        while (lease is null)
+        {
+            SetStage(Stage.Dhcp, "No free address in the DHCP pool");
+            if (!await WaitAsync(5, ct)) return;
+            lease = _world.Lease(Config.Mac);
+        }
+        Ip = lease;
         if (Firmware is not null) Firmware.Ip = Ip;
         ConnectedLog();
 
@@ -218,7 +289,7 @@ public sealed class VirtualDevice : IAsyncDisposable
             try
             {
                 _mqttLost = false;
-                if (Firmware is null) CreateFirmware();
+                if (Firmware is null) await CreateFirmwareAsync().ConfigureAwait(false);
                 Firmware!.Ip = Ip;
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 timeout.CancelAfter(TimeSpan.FromSeconds(6));
@@ -235,6 +306,7 @@ public sealed class VirtualDevice : IAsyncDisposable
             OnlineSince = DateTimeOffset.UtcNow;
             MqttLog("connected");
             _lastTele = DateTimeOffset.MinValue;
+            ClearLegacyDiscovery();
 
             while (true)
             {
@@ -289,9 +361,26 @@ public sealed class VirtualDevice : IAsyncDisposable
         catch { /* already gone */ }
     }
 
-    private void CreateFirmware()
+    /// <summary>
+    /// Earlier sandboxes named entities by part id; ESPHome names them by entity name. Remove the old retained discovery
+    /// topics once connected so the hub doesn't keep ghost entities.
+    /// </summary>
+    private void ClearLegacyDiscovery()
     {
-        if (Firmware is not null) { _ = Firmware.DisposeAsync(); Firmware = null; }
+        if (Config.Firmware == "tasmota" || Firmware is not { } fw) return;
+        var current = Design.Entities.Select(e => (DeviceDesign.Domain(e.Entity.Kind), e.ObjectId)).ToHashSet();
+        var legacy = Design.Entities.Where(e => e.Key != e.ObjectId && !current.Contains((DeviceDesign.Domain(e.Entity.Kind), e.Key)))
+            .Select(e => $"homeassistant/{DeviceDesign.Domain(e.Entity.Kind)}/{NodeName}/{e.Key}/config").ToList();
+        if (legacy.Count > 0) Enqueue(() => fw.ClearRetainedAsync(legacy));
+    }
+
+    private async Task CreateFirmwareAsync()
+    {
+        if (Firmware is { } old)
+        {
+            Firmware = null;
+            try { await old.DisposeAsync().ConfigureAwait(false); } catch { /* already gone */ }
+        }
         SimulatedDevice fw;
         if (Config.Firmware == "tasmota")
         {
@@ -303,13 +392,13 @@ public sealed class VirtualDevice : IAsyncDisposable
                 _ => SonoffModel.BasicR2,
             };
             var s = new TasmotaSonoff(NodeName, Config.Mac, model, Config.Name) { ExternalEnergyAccounting = true };
-            s.AddEnergyKwh(_energyKwh - s.EnergyTotalKwh);
+            s.AddEnergyKwh(Config.EnergyKwh - s.EnergyTotalKwh);
             s.PowerChanged += (_, _) => _world.Nudge();
             fw = s;
         }
         else
         {
-            var comps = DeviceDesign.Entities(Config).Select(e => new EsphomeComponent
+            var comps = Design.Entities.Select(e => new EsphomeComponent
             {
                 Type = e.Entity.Kind switch
                 {
@@ -348,8 +437,8 @@ public sealed class VirtualDevice : IAsyncDisposable
         CurrentMa = 0;
         if (!Config.Powered || Stage == Stage.Off) return;
         var room = env.Room(Config.RoomId);
-        var power = DeviceDesign.Power(Config);
-        double ma = power.IdleMa;
+        var design = Design;
+        double ma = design.Power.IdleMa;
 
         if (Firmware is TasmotaSonoff s)
         {
@@ -368,16 +457,16 @@ public sealed class VirtualDevice : IAsyncDisposable
             foreach (var p in Config.Parts)
             {
                 var spec = Catalog.Part(p.Part);
-                if (spec?.Interface == PartInterface.LedStrip && node.Light(p.Id) is { On: true } l)
+                if (spec?.Interface == PartInterface.LedStrip && node.Light(ObjId(p)) is { On: true } l)
                 {
-                    var leds = DeviceDesign.Option(p, spec, "leds", 60);
+                    var leds = World.Circuit.StripLeds(p, spec);
                     var colour = (l.Color.R + l.Color.G + l.Color.B) / (3 * 255.0);
                     var level = l.Brightness / 255.0 * (l.Effect is "None" or "" ? colour : 0.4);
-                    ma += leds * 60 * level;
+                    ma += leds * World.Circuit.StripSpec(spec.Id).PixelA * 1000 * level;
                     stripLevels[p.Id] = level;
                     room.ArtificialLux += 2.5 * leds * level;
                 }
-                else if (spec?.Interface == PartInterface.Relay && node.Switch(p.Id) == true)
+                else if (spec?.Interface == PartInterface.Relay && node.Switch(ObjId(p)) == true)
                 {
                     relays[p.Id] = true;
                     ma += spec.ActiveMa;
@@ -385,8 +474,8 @@ public sealed class VirtualDevice : IAsyncDisposable
                 }
             }
             if (Geyser(env) is { } g)
-                g.RelayOn = Config.Parts.Any(p => p.Drives == "geyser" && node.Switch(p.Id) == true);
-            Circuit = World.Circuit.Live(Config, stripLevels, relays);
+                g.RelayOn = Config.Parts.Any(p => p.Drives == "geyser" && node.Switch(ObjId(p)) == true);
+            Circuit = World.Circuit.Live(Config, design.Plan, stripLevels, relays);
         }
         CurrentMa = ma;
         if (Stage != Stage.Booting && _brownoutReason is null && Config.Firmware != "tasmota" && Circuit?.Overload is { } overload)
@@ -400,8 +489,8 @@ public sealed class VirtualDevice : IAsyncDisposable
     {
         switch (part?.Drives)
         {
-            case "light": room.ArtificialLux += lux ?? DeviceDesign.Option(part, Catalog.Part(part.Part)!, "lampLux", 250); break;
-            case "heater": room.HeatWatts += DeviceDesign.Option(part, Catalog.Part(part.Part)!, "loadWatts", 2000); break;
+            case "light": room.ArtificialLux += lux ?? DeviceDesign.Option(part, Catalog.Part(part.Part), "lampLux", 250); break;
+            case "heater": room.HeatWatts += DeviceDesign.Option(part, Catalog.Part(part.Part), "loadWatts", 2000); break;
             case "pump": room.PumpOn = true; break;
             case null: if (lux is not null) room.ArtificialLux += lux.Value; break;
         }
@@ -420,7 +509,7 @@ public sealed class VirtualDevice : IAsyncDisposable
             if (spec?.Interface != PartInterface.Relay) continue;
             var on = Firmware switch
             {
-                EsphomeNode n => n.Switch(p.Id) == true,
+                EsphomeNode n => n.Switch(ObjId(p)) == true,
                 TasmotaSonoff s => s.Power(Math.Max(1, Config.Parts.IndexOf(p) + 1)),
                 _ => false,
             };
@@ -429,25 +518,28 @@ public sealed class VirtualDevice : IAsyncDisposable
         return w;
     }
 
-    /// <summary>Samples every sensor with its datasheet behaviour and publishes what the firmware would. Called every tick.</summary>
-    public async Task TickAsync(HouseEnvironment env, double realSeconds, double simSeconds, DateTimeOffset now)
+    /// <summary>
+    /// Samples every sensor with its datasheet behaviour and queues what the firmware would publish. Called every tick
+    /// under the world lock; it does no network I/O itself.
+    /// </summary>
+    public void Tick(HouseEnvironment env, double realSeconds, double simSeconds, DateTimeOffset now)
     {
         if (Stage != Stage.Online || Firmware is null) return;
         var room = env.Room(Config.RoomId);
         var load = LoadWatts(env);
-        _energyKwh += load / 1000 * simSeconds / 3600;
+        Config.EnergyKwh += load / 1000 * simSeconds / 3600;
 
         if (Firmware is TasmotaSonoff s)
         {
             s.WifiSignal = Rssi;
             if (s.Model == SonoffModel.PowR2)
             {
-                s.AddEnergyKwh(_energyKwh - s.EnergyTotalKwh);
-                var measured = Geyser(env) is { } g ? (g.Heating ? g.ElementWatts : 0) : (Config.Parts.FirstOrDefault() is { } rp ? DeviceDesign.Option(rp, Catalog.Part("relay")!, "loadWatts", 60) : 60);
+                s.AddEnergyKwh(Config.EnergyKwh - s.EnergyTotalKwh);
+                var measured = Geyser(env) is { } g ? (g.Heating ? g.ElementWatts : 0) : (Config.Parts.FirstOrDefault() is { } rp ? DeviceDesign.Option(rp, Catalog.Part("relay"), "loadWatts", 60) : 60);
                 measured = Math.Round(measured * (1 + (_rng.NextDouble() - 0.5) * 0.01), 1);
                 var changed = Math.Abs(s.LoadWatts - measured) > Math.Max(5, measured * 0.02);
                 s.LoadWatts = measured;
-                if (changed) await s.ReportEnergyAsync().ConfigureAwait(false);
+                if (changed) Enqueue(s.ReportEnergyAsync, droppable: true);
                 Readings["power"] = s.PowerWatts;
                 Readings["energy"] = Math.Round(s.EnergyTotalKwh, 3);
             }
@@ -455,37 +547,44 @@ public sealed class VirtualDevice : IAsyncDisposable
             if ((now - _lastTele).TotalSeconds >= _world.Options.TelePeriodSeconds)
             {
                 _lastTele = now;
-                await s.SendTelemetryAsync().ConfigureAwait(false);
+                Enqueue(s.SendTelemetryAsync, droppable: true);
             }
             return;
         }
 
         if (Firmware is not EsphomeNode node) return;
         var interval = _world.Options.SensorIntervalSeconds;
-        foreach (var e in DeviceDesign.Entities(Config))
+        foreach (var e in Design.Entities)
         {
             switch (e.Entity.Kind)
             {
                 case EntityKind.Light:
                     if (node.Light(e.ObjectId) is { } l)
-                        Readings[e.ObjectId] = new { on = l.On, brightness = l.Brightness, color = $"#{l.Color.R:x2}{l.Color.G:x2}{l.Color.B:x2}", effect = l.Effect };
+                        Readings[e.Key] = new { on = l.On, brightness = l.Brightness, color = $"#{l.Color.R:x2}{l.Color.G:x2}{l.Color.B:x2}", effect = l.Effect };
                     continue;
                 case EntityKind.Switch:
-                    Readings[e.ObjectId] = node.Switch(e.ObjectId);
+                    Readings[e.Key] = node.Switch(e.ObjectId);
                     continue;
                 case EntityKind.Binary:
                     var b = BinaryTruth(e, room, now);
-                    Readings[e.ObjectId] = b;
-                    await node.SetBinaryAsync(e.ObjectId, b).ConfigureAwait(false);
+                    var changedB = !Equals(Readings.GetValueOrDefault(e.Key), b);
+                    Readings[e.Key] = b;
+                    var objB = e.ObjectId;
+                    // The node only publishes on change; skip queueing when nothing changed.
+                    if (changedB || node.Binary(objB) != b) Enqueue(() => node.SetBinaryAsync(objB, b));
                     continue;
             }
 
             if (e.Entity.Quantity is not { } q) continue;
             var truth = Truth(q, e, env, room, load, now);
-            if (!_channels.TryGetValue(e.ObjectId, out var ch))
+            SensorChannel? ch;
+            lock (_stateLock)
             {
-                var bias = (_rng.NextDouble() - 0.5) * e.Entity.Accuracy; // each physical part is a little off
-                _channels[e.ObjectId] = ch = new SensorChannel { Lagged = truth, Bias = bias, NextAt = now.AddSeconds(_rng.NextDouble() * 2) };
+                if (!_channels.TryGetValue(e.Key, out ch))
+                {
+                    var bias = (_rng.NextDouble() - 0.5) * e.Entity.Accuracy; // each physical part is a little off
+                    _channels[e.Key] = ch = new SensorChannel { Lagged = truth, Bias = bias, NextAt = now.AddSeconds(_rng.NextDouble() * 2) };
+                }
             }
             ch.Lagged = e.Entity.LagSeconds > 0
                 ? ch.Lagged + (truth - ch.Lagged) * (1 - Math.Exp(-realSeconds * Math.Max(1, _world.Config.Speed / 30) / e.Entity.LagSeconds))
@@ -501,8 +600,9 @@ public sealed class VirtualDevice : IAsyncDisposable
                 continue;
             }
             var value = Measure(e.Entity, ch, truth);
-            Readings[e.ObjectId] = value;
-            await node.SetSensorAsync(e.ObjectId, value).ConfigureAwait(false);
+            Readings[e.Key] = value;
+            var obj = e.ObjectId;
+            Enqueue(() => node.SetSensorAsync(obj, value), droppable: true);
         }
     }
 
@@ -537,7 +637,7 @@ public sealed class VirtualDevice : IAsyncDisposable
         Quantity.Power => load,
         Quantity.Voltage => env.MainsVoltage,
         Quantity.Current => load / env.MainsVoltage,
-        Quantity.Energy => _energyKwh,
+        Quantity.Energy => Config.EnergyKwh,
         _ => 0,
     };
 
@@ -567,7 +667,16 @@ public sealed class VirtualDevice : IAsyncDisposable
 
     // ---------------------------------------------------------------- actions
 
-    public async Task<string?> ActAsync(string action, Dictionary<string, string>? args, HouseEnvironment env)
+    /// <summary>Removes the retained discovery (as a re-flash or factory reset does), then reboots; in order, off the world lock.</summary>
+    public void ClearDiscoveryThenReboot()
+    {
+        if (Firmware is { IsConnected: true } f) Enqueue(f.ClearDiscoveryAsync);
+        Enqueue(() => { Reboot(); return Task.CompletedTask; });
+    }
+
+    public Task<string?> ActAsync(string action, Dictionary<string, string>? args, HouseEnvironment env) => Task.FromResult(Act(action, args, env));
+
+    public string? Act(string action, Dictionary<string, string>? args, HouseEnvironment env)
     {
         switch (action)
         {
@@ -575,13 +684,20 @@ public sealed class VirtualDevice : IAsyncDisposable
             case "power-off": Config.Powered = false; return null;
             case "reboot": Reboot(); return null;
             case "button":
-                if (Firmware is EsphomeNode n) await n.PressButtonAsync().ConfigureAwait(false);
-                else if (Firmware is TasmotaSonoff s) await s.PressButtonAsync(int.TryParse(args?.GetValueOrDefault("index"), out var i) ? i : 1).ConfigureAwait(false);
+                if (Firmware is EsphomeNode n) Enqueue(n.PressButtonAsync);
+                else if (Firmware is TasmotaSonoff s)
+                {
+                    var index = int.TryParse(args?.GetValueOrDefault("index"), out var i) ? i : 1;
+                    if (index < 1 || index > s.RelayCount) return $"This device has relays 1 to {s.RelayCount}.";
+                    Enqueue(() => s.PressButtonAsync(index));
+                }
                 else return "The device is not running.";
                 return null;
             case "contact":
-                var part = args?.GetValueOrDefault("part") ?? Config.Parts.FirstOrDefault(p => p.Part == "reed")?.Id;
+                var contacts = Config.Parts.Where(p => Catalog.Part(p.Part)?.Entities.Any(e => e.Quantity == Quantity.Contact) == true).Select(p => p.Id).ToList();
+                var part = args?.GetValueOrDefault("part") ?? contacts.FirstOrDefault();
                 if (part is null) return "This device has no contact sensor.";
+                if (!contacts.Contains(part)) return $"'{part}' is not a contact sensor on this device.";
                 Contacts[part] = !Contacts.GetValueOrDefault(part);
                 return null;
             case "shower":
@@ -598,11 +714,10 @@ public sealed class VirtualDevice : IAsyncDisposable
                 if (Stage != Stage.Provisioning) Reboot();
                 return null;
             case "factory-reset":
-                if (Firmware is { IsConnected: true } f) await f.ClearDiscoveryAsync().ConfigureAwait(false);
                 Config.Provisioned = false;
                 Config.WifiSsid = null;
                 Config.WifiPassword = null;
-                Reboot();
+                ClearDiscoveryThenReboot();
                 return null;
             default:
                 return $"Unknown action '{action}'.";
@@ -682,7 +797,7 @@ public sealed class VirtualDevice : IAsyncDisposable
             foreach (var p in Config.Parts)
                 if (Catalog.Part(p.Part)?.I2cAddress is { } a) yield return $"[{Clock}][C][i2c.idf:089]: Found i2c device at address 0x{a:X2}";
         }
-        foreach (var issue in DeviceDesign.Validate(Config).Where(i => i.Level == "error"))
+        foreach (var issue in Design.Issues.Where(i => i.Level == "error"))
             yield return Config.Firmware == "pi-agent"
                 ? $"{DateTime.Now:MMM dd HH:mm:ss} {NodeName} has-agent[412]: ERROR config: {issue.Message}"
                 : $"[{Clock}][E][component:{issue.PartId ?? "config"}]: {issue.Message}";
@@ -838,10 +953,15 @@ public sealed class VirtualDevice : IAsyncDisposable
         }
     }
 
+    private int _disposed;
+
     public async ValueTask DisposeAsync()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) == 1) return;
         _cts.Cancel();
+        _outbox.Writer.TryComplete();
         if (_runner is not null) { try { await _runner.ConfigureAwait(false); } catch { } }
+        if (_pump is not null) { try { await _pump.ConfigureAwait(false); } catch { } }
         await ShutdownAsync(powerCut: false).ConfigureAwait(false);
         _cts.Dispose();
     }

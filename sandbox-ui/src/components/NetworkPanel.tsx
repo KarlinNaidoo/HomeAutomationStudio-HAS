@@ -1,15 +1,24 @@
 import { useEffect, useState } from 'react'
 import { api } from '../lib/api'
-import type { NetworkConfig, WorldView } from '../lib/types'
+import { passwordIsSet, type WorldView } from '../lib/types'
+import type { NetworkUpdate } from '../lib/api'
+import { ConfirmDialog } from './ConfirmDialog'
 
 export function NetworkPanel({ world, run, onSelectDevice }: { world: WorldView; run: (p: Promise<unknown>) => void; onSelectDevice: (id: string) => void }) {
   const net = world.network
   const [ssid, setSsid] = useState(net.ssid)
-  const [password, setPassword] = useState(net.password)
-  useEffect(() => { setSsid(net.ssid); setPassword(net.password) }, [net.ssid, net.password])
+  // The server never sends the password back: the field starts empty and is only sent when typed.
+  const [password, setPassword] = useState('')
+  const [askReset, setAskReset] = useState(false)
+  useEffect(() => { setSsid(net.ssid) }, [net.ssid])
+  const hasPassword = passwordIsSet(net.password, net.hasPassword)
 
-  const put = (patch: Partial<NetworkConfig>) => run(api.network({ ...net, ...patch }))
-  const credsChanged = ssid !== net.ssid || password !== net.password
+  const put = (patch: Partial<NetworkUpdate>) => {
+    const { password: _pw, hasPassword: _has, ...rest } = net
+    void _pw; void _has
+    return run(api.network({ ...rest, ...patch }))
+  }
+  const credsChanged = ssid !== net.ssid || password !== ''
   const deviceByName = (name?: string | null) => world.devices.find((d) => d.config.name === name)
 
   return (
@@ -32,12 +41,12 @@ export function NetworkPanel({ world, run, onSelectDevice }: { world: WorldView;
         </label>
         <label className="field">
           <span>Password</span>
-          <input value={password} onChange={(e) => setPassword(e.target.value)} />
+          <input type="password" autoComplete="new-password" value={password} placeholder={hasPassword ? 'unchanged' : 'no password'} onChange={(e) => setPassword(e.target.value)} />
         </label>
         {credsChanged && (
           <div className="hint warn">
             Devices keep the old credentials and will fail to join, just like real ones.
-            <button className="btn small" onClick={() => put({ ssid, password })}>Apply</button>
+            <button className="btn small" onClick={() => { put(password ? { ssid, password } : { ssid }); setPassword('') }}>Apply</button>
           </div>
         )}
       </div>
@@ -93,7 +102,13 @@ export function NetworkPanel({ world, run, onSelectDevice }: { world: WorldView;
         <ul className="events">
           {world.events.map((e, i) => <li key={i}>{e}</li>)}
         </ul>
-        <button className="btn ghost small" onClick={() => { if (confirm('Reset the house to the starter setup? Your devices and rooms will be replaced.')) run(api.reset()) }}>Reset house</button>
+        <button className="btn ghost small" onClick={() => setAskReset(true)}>Reset house</button>
+        {askReset && (
+          <ConfirmDialog title="Reset the house?" confirmLabel="Reset house" danger
+            onCancel={() => setAskReset(false)} onConfirm={() => { setAskReset(false); run(api.reset()) }}>
+            <p className="muted">The house goes back to the starter setup. Your devices and rooms will be replaced.</p>
+          </ConfirmDialog>
+        )}
       </div>
     </div>
   )

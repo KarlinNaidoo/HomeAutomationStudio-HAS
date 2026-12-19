@@ -23,6 +23,9 @@ COPY --from=ui /ui/dist ./wwwroot
 ENV ASPNETCORE_URLS=http://0.0.0.0:8070 \
     Sandbox__DataPath=/data \
     DOTNET_gcServer=0
+# Run as the image's non-root "app" user; /data must be writable by it (a fresh named volume copies this ownership).
+RUN mkdir -p /data && chown "$APP_UID":"$APP_UID" /data
+USER $APP_UID
 VOLUME /data
 EXPOSE 8070
 HEALTHCHECK --interval=15s --timeout=3s --start-period=10s \

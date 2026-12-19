@@ -29,6 +29,9 @@ export interface DeviceDraft {
   wifiPassword?: string
 }
 
+/** Network settings to save: leave password out to keep the current one. */
+export type NetworkUpdate = Omit<NetworkConfig, 'password' | 'hasPassword'> & { password?: string }
+
 export const api = {
   catalog: () => call<Catalog>('GET', '/api/catalog'),
   check: (d: Partial<DeviceConfig>) => call<DesignCheck>('POST', '/api/design/check', d),
@@ -38,7 +41,7 @@ export const api = {
   updateDevice: (id: string, d: DeviceDraft) => call('PATCH', `/api/devices/${id}`, d),
   removeDevice: (id: string) => call('DELETE', `/api/devices/${id}`),
   act: (id: string, action: string, args?: Record<string, string>) => call('POST', `/api/devices/${id}/actions/${action}`, args),
-  network: (n: NetworkConfig) => call('PUT', '/api/network', n),
+  network: (n: NetworkUpdate) => call('PUT', '/api/network', n),
   sim: (s: { speed?: number; paused?: boolean; people?: number; hour?: number }) => call('PUT', '/api/sim', s),
   addRoom: (r: Partial<RoomConfig>) => call<RoomConfig>('POST', '/api/rooms', r),
   updateRoom: (id: string, r: Partial<RoomConfig>) => call('PATCH', `/api/rooms/${id}`, r),

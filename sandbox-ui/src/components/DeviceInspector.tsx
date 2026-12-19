@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../lib/api'
-import type { Catalog, CircuitPlan, DeviceView, WorldView } from '../lib/types'
+import { passwordIsSet, readablePassword, type Catalog, type CircuitPlan, type DeviceView, type WorldView } from '../lib/types'
 import { CircuitPanel, DESIGN_TABS, type DesignTab } from './CircuitPanel'
 import { SupplyPicker } from './SupplyPicker'
+import { ConfirmDialog } from './ConfirmDialog'
 import { STAGE_LABEL, ago, fmtValue, signalBars, stageTone } from '../lib/format'
 import { Pipeline } from './Pipeline'
 import { SerialMonitor } from './SerialMonitor'
@@ -22,6 +23,7 @@ export function DeviceInspector({ device: d, world, catalog, serial, version, ru
   onClose: () => void
 }) {
   const [tab, setTab] = useState<Tab>('live')
+  const [ask, setAsk] = useState<'remove' | 'reset' | null>(null)
   const tone = stageTone(d.stage)
   const geyser = world.geysers[d.id]
   const reeds = d.config.parts.filter((p) => p.part === 'reed')
@@ -59,9 +61,21 @@ export function DeviceInspector({ device: d, world, catalog, serial, version, ru
         ))}
         {geyser && <button className="btn" onClick={() => act('shower')}>🚿 Run a shower</button>}
         {!d.config.board.startsWith('sonoff') && <button className="btn" onClick={onEdit}>✎ Rewire</button>}
-        <button className="btn ghost" onClick={() => { if (confirm('Factory reset wipes Wi-Fi and removes the device from the hub.')) act('factory-reset') }}>Factory reset</button>
-        <button className="btn ghost danger" onClick={() => { if (confirm(`Remove ${d.config.name} from the house?`)) { run(api.removeDevice(d.id)); onClose() } }}>Remove</button>
+        <button className="btn ghost" onClick={() => setAsk('reset')}>Factory reset</button>
+        <button className="btn ghost danger" onClick={() => setAsk('remove')}>Remove</button>
       </div>
+      {ask === 'reset' && (
+        <ConfirmDialog title={`Factory reset ${d.config.name}?`} confirmLabel="Factory reset" danger
+          onCancel={() => setAsk(null)} onConfirm={() => { setAsk(null); act('factory-reset') }}>
+          <p className="muted">This wipes its Wi-Fi credentials and removes it from the hub. You&apos;ll need to onboard it again.</p>
+        </ConfirmDialog>
+      )}
+      {ask === 'remove' && (
+        <ConfirmDialog title={`Remove ${d.config.name}?`} confirmLabel="Remove device" danger
+          onCancel={() => setAsk(null)} onConfirm={() => { setAsk(null); run(api.removeDevice(d.id)); onClose() }}>
+          <p className="muted">The device is unplugged and taken out of the house. The hub keeps its history until you delete it there.</p>
+        </ConfirmDialog>
+      )}
 
       {d.stage === 'Provisioning' && <Provision device={d} world={world} run={run} />}
 
@@ -203,7 +217,13 @@ export function Design({ d, catalog, onExpand, initial = 'power' }: { d: DeviceV
 
 function Wiring({ d, world, catalog, run }: { d: DeviceView; world: WorldView; catalog: Catalog | null; run: (p: Promise<unknown>) => void }) {
   const [ssid, setSsid] = useState(d.config.wifiSsid ?? '')
-  const [password, setPassword] = useState(d.config.wifiPassword ?? '')
+  // Stored password is redacted by the server: start empty, send only when typed.
+  const [password, setPassword] = useState('')
+  const stored = passwordIsSet(d.config.wifiPassword, d.config.hasWifiPassword)
+  const routerPw = readablePassword(world.network.password)
+  const mismatch = ssid !== world.network.ssid
+    || (password !== '' && routerPw !== null && password !== routerPw)
+    || (password === '' && ssid === (d.config.wifiSsid ?? '') && d.config.wifiMatchesRouter === false)
   const pct = Math.min(100, (d.power.peakMa / d.power.supplyMa) * 100)
   const now = Math.min(100, (d.currentMa / d.power.supplyMa) * 100)
   return (
@@ -234,10 +254,10 @@ function Wiring({ d, world, catalog, run }: { d: DeviceView; world: WorldView; c
         <strong className="small">Wi-Fi stored on the device</strong>
         <div className="row">
           <input aria-label="Stored SSID" value={ssid} onChange={(e) => setSsid(e.target.value)} />
-          <input aria-label="Stored password" value={password} onChange={(e) => setPassword(e.target.value)} />
-          <button className="btn small" onClick={() => run(api.updateDevice(d.id, { wifiSsid: ssid, wifiPassword: password }))}>Save & reboot</button>
+          <input aria-label="Stored password" type="password" autoComplete="new-password" value={password} placeholder={stored ? 'unchanged' : 'no password'} onChange={(e) => setPassword(e.target.value)} />
+          <button className="btn small" onClick={() => { run(api.updateDevice(d.id, password ? { wifiSsid: ssid, wifiPassword: password } : { wifiSsid: ssid })); setPassword('') }}>Save & reboot</button>
         </div>
-        {(ssid !== world.network.ssid || password !== world.network.password) && <p className="hint warn small">These don&apos;t match the router, so the device won&apos;t be able to join.</p>}
+        {mismatch && <p className="hint warn small">These don&apos;t match the router, so the device won&apos;t be able to join.</p>}
       </div>
     </div>
   )

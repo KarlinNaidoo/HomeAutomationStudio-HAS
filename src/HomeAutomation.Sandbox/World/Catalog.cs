@@ -36,6 +36,11 @@ public sealed record BoardSpec
     public int IdleMa { get; init; }
     /// <summary>What the on-board 3.3 V regulator can supply (mA).</summary>
     public int Regulator3V3Ma { get; init; }
+    /// <summary>The on-board 3.3 V regulator part.</summary>
+    public string RegulatorName { get; init; } = "on-board LDO";
+    /// <summary>Products: relay contact rating (A at 230 V AC, resistive) and the maker's stated maximum load (W).</summary>
+    public double RelayRatingA { get; init; }
+    public double MaxLoadWatts { get; init; }
     public string DefaultSda { get; init; } = "GPIO21";
     public string DefaultScl { get; init; } = "GPIO22";
     public bool HasBle { get; init; } = true;
@@ -119,7 +124,7 @@ public static class Catalog
         var pins = new List<PinInfo>();
         for (var g = 0; g <= 39; g++)
         {
-            if (g is 20 or 24 or 28 or 29 or 30 or 31) continue; // not bonded out
+            if (g is 20 or 24 or 28 or 29 or 30 or 31 or 37 or 38) continue; // not bonded out (GPIO37/38 are not on the DevKit V1 headers)
             var name = $"GPIO{g}";
             PinFlags f = Io;
             string? note = null;
@@ -218,7 +223,7 @@ public static class Catalog
         {
             Id = "esp32-devkit", Name = "ESP32 DevKit V1", Chip = "ESP32-D0WD-V3 (WROOM-32E)", Family = "esp32",
             Summary = "Dual-core 240 MHz, Wi-Fi 4 + Bluetooth 4.2, 4 MB flash. The classic all-rounder.",
-            PlatformBoard = "esp32dev", Firmwares = EspFirmwares, Pins = Esp32Pins(), IdleMa = 110, Regulator3V3Ma = 800,
+            PlatformBoard = "esp32dev", Firmwares = EspFirmwares, Pins = Esp32Pins(), IdleMa = 110, Regulator3V3Ma = 400, RegulatorName = "AMS1117-3.3 LDO (about 400 mA usable from 5 V before it overheats)",
         },
         new()
         {
@@ -238,7 +243,7 @@ public static class Catalog
         {
             Id = "esp8266-d1mini", Name = "Wemos D1 mini (ESP8266)", Chip = "ESP8266EX (4 MB flash)", Family = "esp8266",
             Summary = "Single-core 80 MHz, Wi-Fi 4 only (no Bluetooth), one analog pin. Cheap and well supported.",
-            PlatformBoard = "d1_mini", Firmwares = ["esphome", "tasmota"], Pins = Esp8266Pins(), IdleMa = 80, Regulator3V3Ma = 500,
+            PlatformBoard = "d1_mini", Firmwares = ["esphome", "tasmota"], Pins = Esp8266Pins(), IdleMa = 80, Regulator3V3Ma = 500, RegulatorName = "ME6211 / RT9013-class LDO (500 mA)",
             DefaultSda = "GPIO4", DefaultScl = "GPIO5", HasBle = false,
         },
         new()
@@ -255,15 +260,15 @@ public static class Catalog
             PlatformBoard = "Raspberry Pi 4 Model B", Firmwares = ["pi-agent"], Pins = PiPins(), IdleMa = 600, Regulator3V3Ma = 500,
             DefaultSda = "GPIO2", DefaultScl = "GPIO3",
         },
-        Product("sonoff-basic", "Sonoff Basic R2", "ESP8285", "10 A relay in a box, mains powered (HLK power supply inside)."),
-        Product("sonoff-pow", "Sonoff POW R2", "ESP8266", "16 A relay with a CSE7766 power meter. Ideal for a geyser."),
-        Product("sonoff-dual", "Sonoff Dual R2", "ESP8285", "Two independent relays (garden lights and pump)."),
-        Product("sonoff-b05", "Sonoff B05 RGB bulb", "ESP8285", "E27 RGB + white LED bulb running Tasmota."),
+        Product("sonoff-basic", "Sonoff Basic R2", "ESP8285", "10 A (2200 W) relay in a box, mains powered (power supply inside).", 10, 2200),
+        Product("sonoff-pow", "Sonoff POW R2", "ESP8266", "15 A (3500 W) relay with a CSE7766 power meter. A 3-4 kW geyser needs the 20 A POW Elite or a contactor.", 15, 3500),
+        Product("sonoff-dual", "Sonoff Dual R2", "ESP8285", "Two independent relays (garden lights and pump), 10 A (2200 W) in total.", 10, 2200),
+        Product("sonoff-b05", "Sonoff B05 RGB bulb", "ESP8285", "E27 RGB + white LED bulb running Tasmota.", 0, 0),
     ];
 
-    private static BoardSpec Product(string id, string name, string chip, string summary) => new()
+    private static BoardSpec Product(string id, string name, string chip, string summary, double ratingA, double maxWatts) => new()
     {
-        Id = id, Name = name, Chip = chip, Family = "esp8266", Summary = summary, PlatformBoard = name,
+        Id = id, Name = name, Chip = chip, Family = "esp8266", Summary = summary, PlatformBoard = name, RelayRatingA = ratingA, MaxLoadWatts = maxWatts,
         Firmwares = ["tasmota"], Pins = [], IdleMa = 70, Regulator3V3Ma = 300, HasBle = false, IsProduct = true,
     };
 
@@ -300,7 +305,7 @@ public static class Catalog
             [
                 new() { Key = "temperature", Label = "Temperature", Kind = EntityKind.Sensor, Quantity = Quantity.Temperature, DeviceClass = "temperature", Unit = "°C", Min = -40, Max = 85, Accuracy = 1.0, Resolution = 0.01, LagSeconds = 3 },
                 new() { Key = "humidity", Label = "Humidity", Kind = EntityKind.Sensor, Quantity = Quantity.Humidity, DeviceClass = "humidity", Unit = "%", Min = 0, Max = 100, Accuracy = 3, Resolution = 0.01, LagSeconds = 4 },
-                new() { Key = "pressure", Label = "Pressure", Kind = EntityKind.Sensor, Quantity = Quantity.Pressure, DeviceClass = "atmospheric_pressure", Unit = "hPa", Min = 300, Max = 1100, Accuracy = 1, Resolution = 0.18 },
+                new() { Key = "pressure", Label = "Pressure", Kind = EntityKind.Sensor, Quantity = Quantity.Pressure, DeviceClass = "atmospheric_pressure", Unit = "hPa", Min = 300, Max = 1100, Accuracy = 1, Resolution = 0.0018 },
             ],
             Notes = ["Address 0x76 (SDO to GND) or 0x77.", "Reads about 1 °C high when the board heats it; mount it away from the ESP."],
         },
@@ -330,10 +335,10 @@ public static class Catalog
         {
             Id = "hc-sr501", Name = "HC-SR501 PIR", Category = "sensor", Interface = PartInterface.Gpio, PinRoles = ["out"],
             Summary = "Passive infrared motion sensor. Sees movement, not people sitting still.", Supply = "5V", ActiveMa = 0.065,
-            EsphomePlatform = "gpio", WarmupSeconds = 30,
+            EsphomePlatform = "gpio", WarmupSeconds = 60,
             DefaultOptions = new Dictionary<string, double> { ["holdSeconds"] = 5 },
             Entities = [new() { Key = "motion", Label = "Motion", Kind = EntityKind.Binary, Quantity = Quantity.Motion, DeviceClass = "motion" }],
-            Notes = ["Needs 5 V supply (4.5 to 20 V); the output is 3.3 V, safe for the ESP.", "Settles for about 30 to 60 s after power-on and may false-trigger meanwhile.", "Hold time is set with the Tx potentiometer (about 3 s to 5 min)."],
+            Notes = ["Needs 5 V supply (4.5 to 20 V); the output is 3.3 V, safe for the ESP.", "Settles for about 60 s after power-on and may false-trigger meanwhile.", "Hold time is set with the Tx potentiometer (about 3 s to 5 min)."],
         },
         new()
         {
@@ -367,28 +372,28 @@ public static class Catalog
         new()
         {
             Id = "ws2812b", Name = "WS2812B addressable LED strip", Category = "light", Interface = PartInterface.LedStrip, PinRoles = ["data"], OutputRoles = ["data"],
-            Summary = "Individually addressable RGB LEDs, 5 V. Each LED draws up to 60 mA at full white.", Supply = "5V", ActiveMa = 1,
+            Summary = "Individually addressable RGB LEDs, 5 V. Each LED draws up to 60 mA at full white (worst case).", Supply = "5V", ActiveMa = 1,
             EsphomePlatform = "esp32_rmt_led_strip",
-            DefaultOptions = new Dictionary<string, double> { ["leds"] = 60, ["perMeter"] = 60, ["dataWireM"] = 0.3, ["feedWireM"] = 1, ["feeds"] = 0 },
+            DefaultOptions = new Dictionary<string, double> { ["leds"] = 60, ["perMeter"] = 60, ["dataWireM"] = 0.3, ["feedWireM"] = 1, ["feeds"] = 0, ["ohmPerM"] = 0.14 },
             Entities = [new() { Key = "light", Label = "", Kind = EntityKind.Light }],
-            Notes = ["Data line expects 0.7 x 5 V = 3.5 V; 3.3 V from an ESP is marginal. Use a 74AHCT125 level shifter.", "Budget 60 mA per LED at full white (60 LEDs = 3.6 A); power the strip from its own 5 V supply.", "5 V strips lose voltage fast: inject power every 2 to 3 m at 60 LEDs/m or the far end turns orange.", "Add a 330 ohm resistor on data and a 1000 uF capacitor across the supply at each feed point.", "Each pixel regenerates the data signal, so long strips need power injection, not data repeaters."],
+            Notes = ["Data line expects 0.7 x 5 V = 3.5 V; 3.3 V from an ESP is marginal. Use a 74AHCT125 level shifter.", "Budget 60 mA per LED at full white as the worst case (60 LEDs = 3.6 A); power the strip from its own 5 V supply.", "5 V strips lose voltage fast: inject power every 1 to 2 m at 60 LEDs/m or the far end turns orange.", "Add a 330 ohm resistor on data and a 1000 uF capacitor across the supply at each feed point.", "Each pixel regenerates the data signal, so long strips need power injection, not data repeaters."],
         },
         new()
         {
             Id = "ws2815", Name = "WS2815 12 V addressable LED strip", Category = "light", Interface = PartInterface.LedStrip, PinRoles = ["data"], OutputRoles = ["data"],
-            Summary = "12 V addressable RGB strip with a backup data line. A third of the current of a 5 V strip, so far less voltage drop.", Supply = "12V", ActiveMa = 1,
+            Summary = "12 V addressable RGB strip with a backup data line. About 40% of the current of a 5 V strip, so far less voltage drop.", Supply = "12V", ActiveMa = 1,
             EsphomePlatform = "esp32_rmt_led_strip",
-            DefaultOptions = new Dictionary<string, double> { ["leds"] = 300, ["perMeter"] = 60, ["dataWireM"] = 0.3, ["feedWireM"] = 1, ["feeds"] = 0 },
+            DefaultOptions = new Dictionary<string, double> { ["leds"] = 300, ["perMeter"] = 60, ["dataWireM"] = 0.3, ["feedWireM"] = 1, ["feeds"] = 0, ["ohmPerM"] = 0.14 },
             Entities = [new() { Key = "light", Label = "", Kind = EntityKind.Light }],
-            Notes = ["About 18 W per metre at 60 LEDs/m (1.5 A/m at 12 V).", "Needs a 12 V supply; the ESP needs a buck converter down to 5 V.", "The backup data line (BI) keeps the rest of the strip working if one pixel dies.", "Data is still 5 V logic: use a 74AHCT125 from a 3.3 V ESP."],
+            Notes = ["About 25 mA per pixel at 12 V: 18 W per metre at 60 LEDs/m (1.5 A/m).", "Needs a 12 V supply; the ESP needs a buck converter down to 5 V.", "The backup data line (BI) keeps the rest of the strip working if one pixel dies.", "Data is still 5 V logic: use a 74AHCT125 from a 3.3 V ESP."],
         },
         new()
         {
             Id = "relay", Name = "5 V relay module (SRD-05VDC)", Category = "actuator", Interface = PartInterface.Relay, PinRoles = ["in"], OutputRoles = ["in"],
-            Summary = "Switches a mains load (lamp, heater, pump) up to 10 A.", Supply = "5V", ActiveMa = 72, EsphomePlatform = "gpio",
-            DefaultOptions = new Dictionary<string, double> { ["loadWatts"] = 60 },
+            Summary = "Switches a mains load (lamp, small pump). Contacts rated 10 A resistive: keep heaters under 5 A and motors or LED drivers under 2.5 A.", Supply = "5V", ActiveMa = 72, EsphomePlatform = "gpio",
+            DefaultOptions = new Dictionary<string, double> { ["loadWatts"] = 60, ["ratingA"] = 10 },
             Entities = [new() { Key = "relay", Label = "", Kind = EntityKind.Switch }],
-            Notes = ["The coil draws about 70 mA from 5 V while on.", "Most modules are active-low: set inverted: true."],
+            Notes = ["The coil draws about 70 mA from 5 V while on.", "Most modules are active-low: set inverted: true.", "A 5 V module may not switch reliably from 3.3 V GPIO: use a 3.3 V-trigger module, power the opto from 3.3 V (JD-VCC jumper off), or drive it through an NPN/logic MOSFET with a 1N4148 flyback diode."],
         },
         new()
         {
@@ -401,7 +406,7 @@ public static class Catalog
                 new() { Key = "current", Label = "Current", Kind = EntityKind.Sensor, Quantity = Quantity.Current, DeviceClass = "current", Unit = "A", Decimals = 2, Min = 0, Max = 16, Accuracy = 1, RelativeAccuracy = true, Resolution = 0.01 },
                 new() { Key = "energy", Label = "Energy", Kind = EntityKind.Sensor, Quantity = Quantity.Energy, DeviceClass = "energy", Unit = "kWh", Decimals = 3, Min = 0, Resolution = 0.001 },
             ],
-            Notes = ["Reads the relay on the same device.", "SA mains: 230 V nominal, 216 to 253 V allowed."],
+            Notes = ["Reads the relay on the same device.", "SA mains: 230 V nominal, +/-10% (207 to 253 V)."],
         },
         new()
         {

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { api } from './lib/api'
 import type { Catalog, DeviceView } from './lib/types'
 import { useWorld } from './lib/useWorld'
@@ -20,6 +20,16 @@ export default function App() {
   const [builder, setBuilder] = useState<{ device?: DeviceView; roomId?: string } | null>(null)
   const [toast, setToast] = useState<string | null>(null)
   const [expanded, setExpanded] = useState<string | null>(null)
+  const inspectorRef = useRef<HTMLElement>(null)
+  const [focusTick, setFocusTick] = useState(0)
+
+  // On narrow screens the inspector sits below the house: bring it into view when something is picked.
+  const select = (sel: Selection) => { setSelection(sel); if (sel) setFocusTick((n) => n + 1) }
+  useEffect(() => {
+    if (!focusTick || !window.matchMedia?.('(max-width: 1100px)').matches) return
+    const t = setTimeout(() => inspectorRef.current?.scrollIntoView({ block: 'start' }), 30)
+    return () => clearTimeout(t)
+  }, [focusTick])
 
   useEffect(() => {
     api.catalog().then(setCatalog).catch((e) => setToast(String(e)))
@@ -51,20 +61,20 @@ export default function App() {
       <TopBar world={world} connected={live.connected} onAdd={() => setBuilder({})} run={run} />
       <main className="layout">
         <aside className="col-left">
-          <NetworkPanel world={world} run={run} onSelectDevice={(id) => setSelection({ kind: 'device', id })} />
+          <NetworkPanel world={world} run={run} onSelectDevice={(id) => select({ kind: 'device', id })} />
         </aside>
         <section className="col-center">
           <HouseMap
             world={world}
             selectedDevice={device?.id}
             selectedRoom={room?.config.id}
-            onSelectDevice={(id) => setSelection({ kind: 'device', id })}
-            onSelectRoom={(id) => setSelection({ kind: 'room', id })}
+            onSelectDevice={(id) => select({ kind: 'device', id })}
+            onSelectRoom={(id) => select({ kind: 'room', id })}
             run={run}
           />
-          <TrafficPanel live={live} world={world} focusDevice={device?.id} onSelectDevice={(id) => setSelection({ kind: 'device', id })} />
+          <TrafficPanel live={live} world={world} focusDevice={device?.id} onSelectDevice={(id) => select({ kind: 'device', id })} />
         </section>
-        <aside className="col-right">
+        <aside className="col-right" ref={inspectorRef}>
           {device ? (
             <DeviceInspector
               key={device.id}
@@ -80,7 +90,7 @@ export default function App() {
             />
           ) : room ? (
             <RoomInspector key={room.config.id} room={room} world={world} run={run}
-              onSelectDevice={(id) => setSelection({ kind: 'device', id })}
+              onSelectDevice={(id) => select({ kind: 'device', id })}
               onAddDevice={() => setBuilder({ roomId: room.config.id })}
               onClose={() => setSelection(null)} />
           ) : (
@@ -95,7 +105,7 @@ export default function App() {
           device={builder.device}
           roomId={builder.roomId}
           onClose={() => setBuilder(null)}
-          onSaved={(id) => { setBuilder(null); setSelection({ kind: 'device', id }) }}
+          onSaved={(id) => { setBuilder(null); select({ kind: 'device', id }) }}
         />
       )}
       {expanded && catalog && world.devices.find((x) => x.id === expanded) && (

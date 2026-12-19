@@ -23,6 +23,9 @@ public sealed class SandboxOptions
 /// <summary>Everything the person configured in the sandbox. Saved to world.json.</summary>
 public sealed class WorldConfig
 {
+    /// <summary>Schema version of world.json; files from a newer sandbox are not loaded (and not overwritten).</summary>
+    public const int CurrentVersion = 2;
+    public int Version { get; set; } = CurrentVersion;
     public NetworkConfig Network { get; set; } = new();
     public List<RoomConfig> Rooms { get; set; } = [];
     public List<DeviceConfig> Devices { get; set; } = [];
@@ -31,6 +34,8 @@ public sealed class WorldConfig
     /// <summary>Simulated seconds per real second.</summary>
     public double Speed { get; set; } = 60;
     public bool Paused { get; set; }
+    /// <summary>DHCP leases on the virtual LAN, MAC -> IP, so devices keep their address across restarts.</summary>
+    public Dictionary<string, string> Leases { get; set; } = [];
 }
 
 /// <summary>The virtual home Wi-Fi router and the path to the hub's MQTT broker.</summary>
@@ -89,6 +94,8 @@ public sealed class DeviceConfig
     /// <summary>Credentials stored on the device (may be wrong on purpose).</summary>
     public string? WifiSsid { get; set; }
     public string? WifiPassword { get; set; }
+    /// <summary>Energy counted by a metering device (Sonoff POW total), kept across restarts.</summary>
+    public double EnergyKwh { get; set; }
 }
 
 /// <summary>A component wired to a board.</summary>

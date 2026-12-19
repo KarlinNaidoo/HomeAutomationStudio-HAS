@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from 'react'
 import { api } from '../lib/api'
-import type { BoardSpec, Catalog, DesignCheck, DeviceConfig, DeviceView, PartConfig, PartSpec, PinInfo, WorldView } from '../lib/types'
+import type { BoardSpec, Catalog, DesignCheck, DeviceConfig, DeviceView, PartConfig, PartSpec, WorldView } from '../lib/types'
+import { autoPins, has, newPartIdentity, powerProblems, repinForBoard, suggestSupply } from '../lib/builder'
+import { ConfirmDialog } from './ConfirmDialog'
 import { Issues } from './DeviceInspector'
 import { CircuitPanel, DESIGN_TABS, type DesignTab } from './CircuitPanel'
 import { SupplyPicker, type Supply } from './SupplyPicker'
@@ -8,35 +10,7 @@ import { SupplyPicker, type Supply } from './SupplyPicker'
 const CATEGORY: Record<string, string> = { sensor: 'Sensors', light: 'Lights', actuator: 'Relays & actuators', input: 'Inputs', internal: 'Built in' }
 const DRIVES = ['light', 'heater', 'pump', 'geyser', 'appliance']
 
-const has = (p: PinInfo, flag: string) => p.flags.split(', ').includes(flag)
-const risky = (p: PinInfo) => ['Flash', 'Strapping', 'Usb', 'Uart0', 'OnboardLed'].some((f) => has(p, f))
-
-export function slug(s: string) {
-  return s.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'part'
-}
-
-/** Picks sensible pins for a new part: I2C on the board's default bus, analog on ADC1, the rest on free safe GPIOs. */
-export function autoPins(board: BoardSpec, spec: PartSpec, parts: PartConfig[], catalog: Catalog): Record<string, string> {
-  const used = new Set<string>()
-  for (const p of parts) {
-    const s = catalog.parts.find((x) => x.id === p.part)
-    for (const pin of Object.values(p.pins)) if (s?.interface !== 'I2c' && s?.interface !== 'OneWire') used.add(pin)
-    if (s?.interface === 'I2c') { used.add(p.pins.sda); used.add(p.pins.scl) }
-  }
-  const pins: Record<string, string> = {}
-  if (spec.interface === 'I2c') return { sda: board.defaultSda, scl: board.defaultScl }
-  if (spec.interface === 'OneWire') {
-    const bus = parts.find((p) => catalog.parts.find((x) => x.id === p.part)?.interface === 'OneWire')
-    if (bus) return { data: bus.pins.data }
-  }
-  for (const role of spec.pinRoles) {
-    const needsOut = spec.outputRoles.includes(role)
-    const pick = board.pins.find((p) => !used.has(p.name) && !risky(p)
-      && (spec.interface === 'Adc' ? has(p, 'Adc1') : needsOut ? has(p, 'Output') : has(p, 'Input')))
-    if (pick) { pins[role] = pick.name; used.add(pick.name) }
-  }
-  return pins
-}
+export { autoPins, slug } from '../lib/builder'
 
 export function DeviceBuilder({ catalog, world, device, roomId, onClose, onSaved }: {
   catalog: Catalog
@@ -62,6 +36,8 @@ export function DeviceBuilder({ catalog, world, device, roomId, onClose, onSaved
   const [error, setError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [picker, setPicker] = useState(false)
+  const [boardPicked, setBoardPicked] = useState(false)
+  const [confirmPower, setConfirmPower] = useState(false)
 
   useEffect(() => { if (!board.firmwares.includes(firmware)) setFirmware(board.firmwares[0]) }, [board, firmware])
 
@@ -76,12 +52,9 @@ export function DeviceBuilder({ catalog, world, device, roomId, onClose, onSaved
   }, [draft])
 
   const addPart = (spec: PartSpec) => {
-    const base = slug(spec.entities.length === 1 && spec.category !== 'internal' ? spec.name.split(' ')[0] : spec.id)
-    let id = base
-    for (let i = 2; parts.some((p) => p.id === id); i++) id = `${base}_${i}`
-    const label = spec.id === 'wifi-signal' ? 'WiFi Signal' : spec.id === 'uptime' ? 'Uptime' : spec.name.split(/[ /(]/)[0]
+    const { id, name: partName } = newPartIdentity(spec, parts)
     const p: PartConfig = {
-      id, part: spec.id, name: spec.category === 'sensor' || spec.category === 'internal' ? label : spec.name.split(' (')[0],
+      id, part: spec.id, name: partName,
       pins: autoPins(board, spec, parts, catalog), options: { ...spec.defaultOptions }, drives: spec.interface === 'Relay' ? 'light' : null,
     }
     setParts([...parts, p])
@@ -109,6 +82,10 @@ export function DeviceBuilder({ catalog, world, device, roomId, onClose, onSaved
   }
 
   const errors = check?.issues.filter((i) => i.level === 'error').length ?? 0
+  const power = board.isProduct ? [] : powerProblems(check)
+  const suggested = board.isProduct ? null : suggestSupply(check, catalog.supplies, supply)
+  const useSuggested = () => { if (suggested) setSupply({ supplyKind: suggested.kind, supplyVolts: suggested.volts, supplyMa: suggested.ma }) }
+  const flash = () => { if (power.length > 0) setConfirmPower(true); else save() }
   const groups = ['Dev boards', 'Raspberry Pi', 'Sonoff (Tasmota)'] as const
   const groupOf = (b: BoardSpec) => (b.isProduct ? groups[2] : b.family === 'rpi' ? groups[1] : groups[0])
 
@@ -128,6 +105,8 @@ export function DeviceBuilder({ catalog, world, device, roomId, onClose, onSaved
                   <button key={b.id} className={`board-card ${b.id === boardId ? 'on' : ''}`} disabled={editing && b.isProduct !== board.isProduct}
                     onClick={() => {
                       setBoardId(b.id)
+                      setBoardPicked(true)
+                      if (!b.isProduct) setParts((cur) => repinForBoard(b, cur, catalog))
                       if (b.family === 'rpi') setSupply({ supplyKind: 'usb', supplyVolts: 5.1, supplyMa: b.id === 'rpi-4' ? 3000 : 2500 })
                       else if (supply.supplyVolts === 5.1) setSupply({ supplyKind: 'usb', supplyVolts: 5, supplyMa: 2000 })
                     }}>
@@ -159,6 +138,9 @@ export function DeviceBuilder({ catalog, world, device, roomId, onClose, onSaved
               <label className="small check"><input type="checkbox" checked={fresh} onChange={(e) => setFresh(e.target.checked)} /> Fresh out of the box (no Wi-Fi yet, onboard it with Improv)</label>
             )}
 
+            {!editing && boardPicked && !board.isProduct && parts.length === 0 && (
+              <p className="hint first-steps" role="status"><span><strong>Next:</strong> add parts, then check power. {board.name} is selected; tap <em>＋ Add part</em> below, then watch the Checks tab for wiring and power problems.</span></p>
+            )}
             {board.isProduct ? (
               <p className="hint">{board.name} is a finished product: its relay{board.id === 'sonoff-dual' ? 's' : ''}{board.id === 'sonoff-pow' ? ' and power meter' : ''} are built in and it runs Tasmota.</p>
             ) : (
@@ -175,7 +157,7 @@ export function DeviceBuilder({ catalog, world, device, roomId, onClose, onSaved
                         <div className="part-grid">
                           {catalog.parts.filter((p) => p.category === cat).map((p) => (
                             <button key={p.id} className="part-card" onClick={() => addPart(p)}>
-                              <strong>{p.name}</strong>
+                              <strong className="part-title" title={p.name}>{p.name}</strong>
                               <span className="muted small">{p.summary}</span>
                               <span className="tags"><span className="tag">{p.interface}</span><span className="tag">{p.supply}</span>{p.i2cAddress != null && <span className="tag">0x{p.i2cAddress.toString(16).toUpperCase()}</span>}</span>
                             </button>
@@ -194,7 +176,7 @@ export function DeviceBuilder({ catalog, world, device, roomId, onClose, onSaved
                     <div key={i} className={`part-row ${partIssues.some((x) => x.level === 'error') ? 'has-error' : ''}`}>
                       <div className="part-row-head">
                         <input className="part-name" value={p.name} onChange={(e) => update(i, { name: e.target.value })} aria-label="Part name" />
-                        <span className="muted small">{spec.name}</span>
+                        <span className="muted small part-spec" title={spec.name}>{spec.name}</span>
                         <button className="btn icon ghost small" aria-label="Remove part" onClick={() => setParts(parts.filter((_, n) => n !== i))}>✕</button>
                       </div>
                       <div className="row wrap">
@@ -243,6 +225,10 @@ export function DeviceBuilder({ catalog, world, device, roomId, onClose, onSaved
                   <div className="power-bar"><span className="peak" style={{ width: `${Math.min(100, check.power.peakMa / check.power.supplyMa * 100)}%` }} /></div>
                   <p className="small">{check.power.summary}</p>
                 </div>
+                {suggested && (
+                  <p className="hint warn small"><span>The supply is too small for this design. Suggested: <strong>{suggested.label}</strong>.</span>
+                    <button className="btn small" onClick={useSuggested}>Use suggested supply</button></p>
+                )}
                 {!board.isProduct && <NeedList check={check} />}
                 <h4>The hub will see</h4>
                 <ul className="entity-list">
@@ -259,11 +245,26 @@ export function DeviceBuilder({ catalog, world, device, roomId, onClose, onSaved
         </div>
         <div className="modal-foot">
           {error && <span className="hint bad">{error}</span>}
-          {errors > 0 && <span className="muted small">{errors} wiring error{errors > 1 ? 's' : ''}: the board will log them at boot, like real firmware.</span>}
+          {!error && errors === 0 && <span />}
+          {!error && errors > 0 && <span className="muted small">{errors} wiring error{errors > 1 ? 's' : ''}: the board will log them at boot, like real firmware.</span>}
           <button className="btn ghost" onClick={onClose}>Cancel</button>
-          <button className="btn primary" disabled={saving || !name.trim() || !room} onClick={save}>{editing ? 'Flash & reboot' : 'Flash & power on'}</button>
+          <button className="btn primary" disabled={saving || !name.trim() || !room} onClick={flash}>{editing ? 'Flash & reboot' : 'Flash & power on'}</button>
         </div>
       </div>
+      {confirmPower && (
+        <ConfirmDialog
+          title="Power problem: flash anyway?"
+          confirmLabel={editing ? 'Flash & reboot anyway' : 'Flash & power on anyway'}
+          danger
+          onCancel={() => setConfirmPower(false)}
+          onConfirm={() => { setConfirmPower(false); save() }}
+          extra={suggested ? <button className="btn" onClick={() => { useSuggested(); setConfirmPower(false) }}>Use suggested supply</button> : undefined}
+        >
+          <p className="muted">The checks found a power problem. A real board wired like this browns out or won&apos;t start:</p>
+          <ul className="issues">{power.map((m) => <li key={m} className="error"><span className="issue-tag">power</span>{m}</li>)}</ul>
+          {suggested && <p className="small">Suggested supply: <strong>{suggested.label}</strong></p>}
+        </ConfirmDialog>
+      )}
     </div>
   )
 }

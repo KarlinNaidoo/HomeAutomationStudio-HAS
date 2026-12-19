@@ -1,22 +1,25 @@
 import type { DeviceView, StripPlan } from './types'
 
-/** Copper loop resistance of an addressable strip (both rails), ohms per metre. Matches the planner. */
-export const STRIP_OHM_PER_M = 0.06
+/** Copper loop resistance of an addressable strip (both rails), ohms per metre. Matches the planner's default. */
+export const STRIP_OHM_PER_M = 0.14
 
 /**
  * Voltage along a strip when it shows full white scaled by `level` (0..1).
- * Each section is fed at its start and the load is spread evenly along it.
+ * Each section is fed at its centre and the load is spread evenly along it (as the planner assumes).
  */
 export function stripProfile(s: StripPlan, level: number, points = 80): { x: number; v: number }[] {
   const out: { x: number; v: number }[] = []
   if (s.lengthM <= 0 || s.feeds <= 0) return out
+  const ohm = (s as StripPlan & { ohmPerM?: number }).ohmPerM ?? STRIP_OHM_PER_M
   const segL = s.lengthM / s.feeds
-  const segA = (s.peakA * level) / s.feeds
+  const half = segL / 2
+  const halfA = (s.peakA * level) / s.feeds / 2
   const vFeed = s.volts - s.feedWireDropV * level
   for (let i = 0; i <= points; i++) {
     const x = (s.lengthM * i) / points
-    const into = Math.min(segL, x - Math.min(s.feeds - 1, Math.floor(x / segL)) * segL)
-    const drop = STRIP_OHM_PER_M * segA * (into - (into * into) / (2 * segL))
+    const seg = Math.min(s.feeds - 1, Math.floor(x / segL))
+    const u = Math.min(half, Math.abs(x - (seg + 0.5) * segL))
+    const drop = ohm * halfA * (u - (u * u) / (2 * half))
     out.push({ x, v: vFeed - drop })
   }
   return out

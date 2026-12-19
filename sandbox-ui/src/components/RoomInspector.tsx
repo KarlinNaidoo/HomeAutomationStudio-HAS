@@ -1,4 +1,6 @@
+import { useState } from 'react'
 import { api } from '../lib/api'
+import { ConfirmDialog } from './ConfirmDialog'
 import type { RoomView, WorldView } from '../lib/types'
 import { STAGE_LABEL, deviceIcon, stageTone } from '../lib/format'
 import { LineChart } from './LineChart'
@@ -11,6 +13,7 @@ export function RoomInspector({ room: r, world, run, onSelectDevice, onAddDevice
   onAddDevice: () => void
   onClose: () => void
 }) {
+  const [askRemove, setAskRemove] = useState(false)
   const devices = world.devices.filter((d) => d.config.roomId === r.config.id)
   const patch = (p: Partial<typeof r.config>) => run(api.updateRoom(r.config.id, p))
   return (
@@ -70,8 +73,14 @@ export function RoomInspector({ room: r, world, run, onSelectDevice, onAddDevice
       </label>
       <div className="row">
         <button className="btn small ghost" onClick={() => { const n = prompt('Rename room', r.config.name); if (n) patch({ name: n }) }}>Rename</button>
-        <button className="btn small ghost danger" onClick={() => { if (confirm(`Remove ${r.config.name}?`)) { run(api.removeRoom(r.config.id)); onClose() } }}>Remove room</button>
+        <button className="btn small ghost danger" onClick={() => setAskRemove(true)}>Remove room</button>
       </div>
+      {askRemove && (
+        <ConfirmDialog title={`Remove ${r.config.name}?`} confirmLabel="Remove room" danger
+          onCancel={() => setAskRemove(false)} onConfirm={() => { setAskRemove(false); run(api.removeRoom(r.config.id)); onClose() }}>
+          <p className="muted">The room disappears from the house plan.</p>
+        </ConfirmDialog>
+      )}
     </div>
   )
 }

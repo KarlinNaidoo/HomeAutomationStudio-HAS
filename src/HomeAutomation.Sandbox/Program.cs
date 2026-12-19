@@ -24,10 +24,14 @@ builder.Services.AddHostedService(sp => sp.GetRequiredService<SandboxWorld>());
 builder.Services.AddSingleton<HubProbe>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<HubProbe>());
 builder.Services.AddHttpClient("hub", c => c.Timeout = TimeSpan.FromSeconds(3));
-builder.Services.AddCors(o => o.AddDefaultPolicy(p => p.AllowAnyOrigin().AllowAnyHeader().AllowAnyMethod()));
+// The UI is served from this service (and through the Vite proxy in development), so no cross-origin access is needed.
+// Extra origins can be allowed explicitly with Sandbox__CorsOrigins (comma-separated).
+var corsOrigins = (builder.Configuration["Sandbox:CorsOrigins"] ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+if (corsOrigins.Length > 0)
+    builder.Services.AddCors(o => o.AddDefaultPolicy(p => p.WithOrigins(corsOrigins).AllowAnyHeader().AllowAnyMethod()));
 
 var app = builder.Build();
-app.UseCors();
+if (corsOrigins.Length > 0) app.UseCors();
 app.UseWebSockets(new WebSocketOptions { KeepAliveInterval = TimeSpan.FromSeconds(20) });
 app.UseDefaultFiles();
 app.UseStaticFiles();
@@ -38,65 +42,97 @@ var api = app.MapGroup("/api");
 
 api.MapGet("/live", () => Results.Ok(new { status = "alive" }));
 
-api.MapGet("/world", (SandboxWorld w, HubProbe p) => Results.Json(Snapshot.World(w, p), json));
+api.MapGet("/world", async (SandboxWorld w, HubProbe p, CancellationToken ct)
+    => Results.Json(await w.ReadAsync(() => JsonSerializer.SerializeToElement(Snapshot.World(w, p), json), ct), json));
 
 api.MapGet("/catalog", () => Results.Json(new { boards = Catalog.Boards, parts = Catalog.Parts, supplies = Circuit.Supplies }, json));
 
-api.MapPost("/design/check", (DeviceConfig d, SandboxWorld w) => Results.Json(new
+api.MapPost("/design/check", (DeviceConfig d, SandboxWorld w) =>
 {
-    issues = DeviceDesign.Validate(d),
-    power = DeviceDesign.Power(d),
-    circuit = Circuit.Plan(d),
-    entities = DeviceDesign.Entities(d).Select(e => new { e.ObjectId, e.Name, kind = e.Entity.Kind.ToString(), e.Entity.Unit, e.Entity.DeviceClass }),
-    config = DeviceDesign.FirmwareConfig(d, w.Config.Network),
-}, json));
+    var board = Catalog.Board(d.Board ?? "");
+    if (board is null) return Results.BadRequest(new { error = "Pick a board." });
+    d.Parts ??= [];
+    if (SandboxWorld.CheckParts(d.Parts, board) is { } partError) return Results.BadRequest(new { error = partError });
+    d.SupplyMa = Math.Clamp(d.SupplyMa, 1, 100_000);
+    d.SupplyVolts = double.IsFinite(d.SupplyVolts) ? Math.Clamp(d.SupplyVolts, 1, 400) : 5;
+    var plan = Circuit.Plan(d);
+    return Results.Json(new
+    {
+        issues = DeviceDesign.Validate(d, plan),
+        power = DeviceDesign.Power(d, plan),
+        circuit = plan,
+        entities = DeviceDesign.Entities(d).Select(e => new { e.ObjectId, e.Key, e.Name, kind = e.Entity.Kind.ToString(), e.Entity.Unit, e.Entity.DeviceClass }),
+        config = DeviceDesign.FirmwareConfig(d, w.Config.Network),
+    }, json);
+});
 
-api.MapGet("/devices/{id}", (string id, SandboxWorld w) => w.Device(id) is { } d ? Results.Json(Snapshot.Device(d, w), json) : Results.NotFound());
+api.MapGet("/devices/{id}", async (string id, SandboxWorld w, CancellationToken ct)
+    => w.Device(id) is { } d ? Results.Json(await w.ReadAsync(() => JsonSerializer.SerializeToElement(Snapshot.Device(d, w), json), ct), json) : Results.NotFound());
 
-api.MapGet("/devices/{id}/circuit", (string id, SandboxWorld w)
-    => w.Device(id) is { } d ? Results.Json(new { plan = Circuit.Plan(d.Config), live = d.Circuit }, json) : Results.NotFound());
+api.MapGet("/devices/{id}/circuit", async (string id, SandboxWorld w, CancellationToken ct)
+    => w.Device(id) is { } d ? Results.Json(await w.ReadAsync(() => JsonSerializer.SerializeToElement(new { plan = d.Design.Plan, live = d.Circuit }, json), ct), json) : Results.NotFound());
 
 api.MapGet("/devices/{id}/serial", (string id, SandboxWorld w) => w.Device(id) is { } d ? Results.Json(d.SerialTail(1500), json) : Results.NotFound());
 
-api.MapGet("/devices/{id}/firmware", (string id, SandboxWorld w)
-    => w.Device(id) is { } d ? Results.Text(DeviceDesign.FirmwareConfig(d.Config, w.Config.Network), "text/yaml") : Results.NotFound());
+api.MapGet("/devices/{id}/firmware", async (string id, SandboxWorld w, CancellationToken ct)
+    => w.Device(id) is { } d ? Results.Text(await w.ReadAsync(() => DeviceDesign.FirmwareConfig(d.Config, w.Config.Network), ct), "text/yaml") : Results.NotFound());
 
 api.MapPost("/devices", async (DeviceDraft draft, SandboxWorld w) =>
 {
-    var (device, error) = await w.WithLock(() => w.AddDevice(draft));
+    var (device, error) = await w.WithLock(() =>
+    {
+        var (d, e) = w.AddDevice(draft);
+        return (d is null ? null : Snapshot.Config(d, w.Config.Network), e);
+    });
     return error is null ? Results.Json(device, json, statusCode: 201) : Results.BadRequest(new { error });
 });
 
 api.MapPatch("/devices/{id}", async (string id, DeviceDraft draft, SandboxWorld w) =>
 {
-    var error = await w.WithLockAsync(() => w.UpdateDeviceAsync(id, draft));
+    var error = await w.WithLock(() => w.UpdateDevice(id, draft));
     return error is null ? Results.NoContent() : Results.BadRequest(new { error });
 });
 
 api.MapDelete("/devices/{id}", async (string id, SandboxWorld w)
-    => await w.WithLockAsync(() => w.RemoveDeviceAsync(id)) ? Results.NoContent() : Results.NotFound());
+    => await w.RemoveDeviceAsync(id) ? Results.NoContent() : Results.NotFound());
 
 api.MapPost("/devices/{id}/actions/{action}", async (string id, string action, HttpRequest req, SandboxWorld w) =>
 {
     if (w.Device(id) is not { } d) return Results.NotFound();
     Dictionary<string, string>? args = null;
-    if (req.ContentLength > 0) args = await req.ReadFromJsonAsync<Dictionary<string, string>>();
-    var error = await w.WithLockAsync(() => d.ActAsync(action, args, w.Env));
+    // Read whatever body there is (Content-Length or chunked), up to 16 KB.
+    if (req.ContentLength is null or > 0)
+    {
+        if (req.ContentLength > 16_384) return Results.BadRequest(new { error = "Request body too large." });
+        using var reader = new StreamReader(req.Body);
+        var buffer = new char[16_385];
+        var read = await reader.ReadBlockAsync(buffer, 0, buffer.Length);
+        if (read > 16_384) return Results.BadRequest(new { error = "Request body too large." });
+        var body = new string(buffer, 0, read);
+        if (!string.IsNullOrWhiteSpace(body))
+        {
+            try { args = JsonSerializer.Deserialize<Dictionary<string, string>>(body, json); }
+            catch (JsonException) { return Results.BadRequest(new { error = "The body must be a JSON object of strings, e.g. {\"part\": \"front_door\"}." }); }
+        }
+    }
+    var error = await w.WithLock(() => d.Act(action, args, w.Env));
     return error is null ? Results.NoContent() : Results.BadRequest(new { error });
 });
 
-api.MapPut("/network", async (NetworkConfig n, SandboxWorld w) =>
+api.MapPut("/network", async (NetworkUpdate n, SandboxWorld w) =>
 {
     if (string.IsNullOrWhiteSpace(n.Ssid)) return Results.BadRequest(new { error = "The network needs a name." });
+    if (n.Ssid.Trim().Length > 32) return Results.BadRequest(new { error = "A Wi-Fi network name is at most 32 characters." });
+    if (n.Password is { Length: > 64 }) return Results.BadRequest(new { error = "A Wi-Fi password is at most 64 characters." });
     await w.WithLock(() =>
     {
         var c = w.Config.Network;
         c.Ssid = n.Ssid.Trim();
-        c.Password = n.Password;
-        c.RouterOn = n.RouterOn;
-        c.BrokerReachable = n.BrokerReachable;
-        c.Flaky = n.Flaky;
-        c.InterferenceDb = Math.Clamp(n.InterferenceDb, 0, 40);
+        if (n.Password is not null) c.Password = n.Password; // missing = keep the current password (it is never sent to the UI)
+        if (n.RouterOn is { } on) c.RouterOn = on;
+        if (n.BrokerReachable is { } br) c.BrokerReachable = br;
+        if (n.Flaky is { } fl) c.Flaky = fl;
+        if (n.InterferenceDb is { } db) c.InterferenceDb = Math.Clamp(db, 0, 40);
         return true;
     });
     return Results.NoContent();
@@ -106,10 +142,10 @@ api.MapPut("/sim", async (SimSettings s, SandboxWorld w) =>
 {
     await w.WithLock(() =>
     {
-        if (s.Speed is { } sp) w.Config.Speed = Math.Clamp(sp, 1, 3600);
+        if (s.Speed is { } sp && double.IsFinite(sp)) w.Config.Speed = Math.Clamp(sp, 1, 3600);
         if (s.Paused is { } pa) w.Config.Paused = pa;
         if (s.People is { } pe) w.Config.People = Math.Clamp(pe, 0, 8);
-        if (s.Hour is { } h)
+        if (s.Hour is { } h && double.IsFinite(h))
         {
             var local = w.Env.SimNow;
             w.Env.SimNow = new DateTimeOffset(local.Date, local.Offset).AddHours(Math.Clamp(h, 0, 23.99));
@@ -131,14 +167,14 @@ api.MapPatch("/rooms/{id}", async (string id, RoomPatch p, SandboxWorld w) =>
     {
         var r = w.Config.Rooms.FirstOrDefault(x => x.Id == id);
         if (r is null) return false;
-        if (!string.IsNullOrWhiteSpace(p.Name)) r.Name = p.Name.Trim();
+        if (!string.IsNullOrWhiteSpace(p.Name)) r.Name = p.Name.Trim()[..Math.Min(64, p.Name.Trim().Length)];
         if (p.Signal is { } s) r.Signal = Math.Clamp(s, -100, -30);
-        if (p.Insulation is { } i) r.Insulation = Math.Clamp(i, 0, 1);
-        if (p.WindowLux is { } l) r.WindowLux = Math.Clamp(l, 0, 100000);
-        if (p.X is { } x) r.X = x;
-        if (p.Y is { } y) r.Y = y;
-        if (p.W is { } ww) r.W = Math.Max(1, ww);
-        if (p.H is { } hh) r.H = Math.Max(1, hh);
+        if (p.Insulation is { } i && double.IsFinite(i)) r.Insulation = Math.Clamp(i, 0, 1);
+        if (p.WindowLux is { } l && double.IsFinite(l)) r.WindowLux = Math.Clamp(l, 0, 100000);
+        if (p.X is { } x) r.X = Math.Clamp(x, -48, 96);
+        if (p.Y is { } y) r.Y = Math.Clamp(y, -48, 96);
+        if (p.W is { } ww) r.W = Math.Clamp(ww, 1, 48);
+        if (p.H is { } hh) r.H = Math.Clamp(hh, 1, 48);
         return true;
     });
     return ok ? Results.NoContent() : Results.NotFound();
@@ -158,29 +194,12 @@ api.MapPost("/rooms/{id}/walk", async (string id, SandboxWorld w) =>
 
 api.MapPost("/reset", async (SandboxWorld w) =>
 {
-    await w.WithLockAsync(async () =>
-    {
-        foreach (var d in w.Devices.ToList()) await w.RemoveDeviceAsync(d.Config.Id);
-        var fresh = DefaultWorld.Create();
-        w.Config.Rooms.Clear();
-        w.Config.Rooms.AddRange(fresh.Rooms);
-        w.Config.Network.Ssid = fresh.Network.Ssid;
-        w.Config.Network.Password = fresh.Network.Password;
-        w.Config.Network.RouterOn = true;
-        w.Config.Network.BrokerReachable = true;
-        w.Config.Network.Flaky = false;
-        w.Config.Network.InterferenceDb = 0;
-        w.Config.People = fresh.People;
-        w.Config.Speed = fresh.Speed;
-        w.Config.Paused = false;
-        foreach (var d in fresh.Devices) w.AddExisting(d);
-        return true;
-    });
+    await w.ResetAsync();
     return Results.NoContent();
 });
 
 // Live feed: world snapshot twice a second plus every serial line and MQTT packet since the client's last one.
-app.Map("/ws", async (HttpContext http, SandboxWorld w, HubProbe p) =>
+app.Map("/ws", async (HttpContext http, SandboxWorld w, HubProbe p, ILogger<SandboxWorld> log) =>
 {
     if (!http.WebSockets.IsWebSocketRequest) { http.Response.StatusCode = 400; return; }
     using var ws = await http.WebSockets.AcceptWebSocketAsync();
@@ -197,13 +216,21 @@ app.Map("/ws", async (HttpContext http, SandboxWorld w, HubProbe p) =>
     {
         while (ws.State == WebSocketState.Open && !ct.IsCancellationRequested && !receive.IsCompleted)
         {
-            var feed = w.FeedSince(seq, 1500);
-            if (feed.Count > 0) seq = feed[^1].Seq;
-            object? world = tick++ % 2 == 0 ? Snapshot.World(w, p) : null;
-            if (world is not null || feed.Count > 0)
+            try
             {
-                var bytes = JsonSerializer.SerializeToUtf8Bytes(new { world, feed }, json);
-                await ws.SendAsync(bytes, WebSocketMessageType.Text, true, ct);
+                var feed = w.FeedSince(seq, 1500);
+                if (feed.Count > 0) seq = feed[^1].Seq;
+                JsonElement? world = tick++ % 2 == 0 ? await w.ReadAsync(() => JsonSerializer.SerializeToElement(Snapshot.World(w, p), json), ct) : null;
+                if (world is not null || feed.Count > 0)
+                {
+                    var bytes = JsonSerializer.SerializeToUtf8Bytes(new { world, feed }, json);
+                    await ws.SendAsync(bytes, WebSocketMessageType.Text, true, ct);
+                }
+            }
+            catch (Exception ex) when (ex is not (OperationCanceledException or WebSocketException))
+            {
+                // One bad snapshot must not end the live feed.
+                log.LogWarning(ex, "Live feed snapshot failed");
             }
             await Task.Delay(250, ct);
         }
@@ -217,6 +244,9 @@ if (Directory.Exists(Path.Combine(app.Environment.ContentRootPath, "wwwroot")))
 
 await app.RunAsync();
 return 0;
+
+/// <summary>PUT /api/network body; omitted fields keep their current value (the password is never sent to the UI).</summary>
+public sealed record NetworkUpdate(string? Ssid, string? Password, bool? RouterOn, bool? BrokerReachable, bool? Flaky, int? InterferenceDb);
 
 public sealed record SimSettings(double? Speed, bool? Paused, int? People, double? Hour);
 

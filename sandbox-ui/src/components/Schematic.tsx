@@ -1,4 +1,5 @@
-import { useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import type { Schematic as SchematicModel, SchematicBlock, SchematicLink, StripPlan } from '../lib/types'
 import { railColor } from '../lib/circuit'
 
@@ -56,32 +57,124 @@ function pinY(p: Placed, name: string) {
   return i < 0 ? p.y + p.h / 2 : p.y + TITLE_H + i * ROW + 6
 }
 
+const ZOOM_MIN = 0.4
+const ZOOM_MAX = 4
+const clampZoom = (z: number) => Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, Math.round(z * 100) / 100))
+
 export function Schematic({ model, strips }: { model: SchematicModel; strips: StripPlan[] }) {
   const [hover, setHover] = useState<string | null>(null)
+  const [zoom, setZoom] = useState(1)
+  const [full, setFull] = useState(false)
+  const [boxW, setBoxW] = useState(0)
+  const canvasRef = useRef<HTMLDivElement>(null)
+  const zoomRef = useRef(zoom)
+  zoomRef.current = zoom
   const { placed, links, width, height, channel0 } = layoutSchematic(model)
   const railLabel = (net: string) => model.rails.find((r) => r.id === net)
   const byRef = (ref: string) => placed.find((p) => p.block.ref === ref)
 
-  return (
-    <div className="schematic-wrap">
-      <svg className="schematic" viewBox={`0 0 ${width} ${height}`} style={{ width: '100%', maxWidth: width, minWidth: Math.min(width, 860), height: 'auto' }} role="img" aria-label="Electrical schematic">
-        <defs>
-          <pattern id="sch-grid" width="10" height="10" patternUnits="userSpaceOnUse">
-            <path d="M10 0H0V10" fill="none" stroke="rgba(255,255,255,0.035)" strokeWidth="1" />
-          </pattern>
-        </defs>
-        <rect width={width} height={height} fill="url(#sch-grid)" />
+  // Base size fits the box (never below 860 px or above natural size); zoom scales from there.
+  const baseW = Math.max(Math.min(width, 860), Math.min(width, boxW || width))
+  const svgW = baseW * zoom
 
-        {links.map((l, k) => (
-          <SignalWire key={k} link={l} k={k} from={byRef(l.fromRef)!} to={byRef(l.toRef)!} channelX={channel0 + k * 12}
-            dim={hover !== null && hover !== l.fromRef && hover !== l.toRef} />
-        ))}
+  /** Zooms around a point of the scroll box (its centre by default), keeping that point still. */
+  const zoomTo = useCallback((next: number, cx?: number, cy?: number) => {
+    const el = canvasRef.current
+    const z0 = zoomRef.current
+    const z1 = clampZoom(next)
+    if (z1 === z0) return
+    if (el) {
+      const px = cx ?? el.clientWidth / 2
+      const py = cy ?? el.clientHeight / 2
+      const ax = (el.scrollLeft + px) / z0
+      const ay = (el.scrollTop + py) / z0
+      requestAnimationFrame(() => { el.scrollLeft = ax * z1 - px; el.scrollTop = ay * z1 - py })
+    }
+    setZoom(z1)
+  }, [])
 
-        {placed.map((p) => (
-          <BlockView key={p.block.ref} p={p} railLabel={railLabel} strip={strips.find((s) => s.partId.toUpperCase() === p.block.ref)}
-            onHover={setHover} dim={hover !== null && hover !== p.block.ref && hover !== 'U1' && !links.some((l) => (l.fromRef === hover && l.toRef === p.block.ref) || (l.toRef === hover && l.fromRef === p.block.ref))} />
-        ))}
-      </svg>
+  useEffect(() => {
+    const el = canvasRef.current
+    if (!el) return
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => setBoxW(el.clientWidth)) : null
+    ro?.observe(el)
+    setBoxW(el.clientWidth)
+    // Ctrl/⌘ + wheel and trackpad pinch (which arrives as ctrl+wheel) zoom; plain wheel still scrolls.
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return
+      e.preventDefault()
+      const r = el.getBoundingClientRect()
+      zoomTo(zoomRef.current * Math.exp(-e.deltaY * 0.0025), e.clientX - r.left, e.clientY - r.top)
+    }
+    // Two-finger pinch on touch screens.
+    const pts = new Map<number, { x: number; y: number }>()
+    let pinch: { d: number; z: number } | null = null
+    const dist = () => { const [a, b] = [...pts.values()]; return Math.hypot(a.x - b.x, a.y - b.y) }
+    const down = (e: PointerEvent) => {
+      if (e.pointerType !== 'touch') return
+      pts.set(e.pointerId, { x: e.clientX, y: e.clientY })
+      if (pts.size === 2) pinch = { d: dist(), z: zoomRef.current }
+    }
+    const move = (e: PointerEvent) => {
+      if (!pts.has(e.pointerId)) return
+      pts.set(e.pointerId, { x: e.clientX, y: e.clientY })
+      if (pinch && pts.size === 2 && pinch.d > 0) {
+        const [a, b] = [...pts.values()]
+        const r = el.getBoundingClientRect()
+        zoomTo(pinch.z * (dist() / pinch.d), (a.x + b.x) / 2 - r.left, (a.y + b.y) / 2 - r.top)
+      }
+    }
+    const up = (e: PointerEvent) => { pts.delete(e.pointerId); if (pts.size < 2) pinch = null }
+    el.addEventListener('wheel', onWheel, { passive: false })
+    el.addEventListener('pointerdown', down)
+    el.addEventListener('pointermove', move)
+    el.addEventListener('pointerup', up)
+    el.addEventListener('pointercancel', up)
+    return () => {
+      ro?.disconnect()
+      el.removeEventListener('wheel', onWheel)
+      el.removeEventListener('pointerdown', down)
+      el.removeEventListener('pointermove', move)
+      el.removeEventListener('pointerup', up)
+      el.removeEventListener('pointercancel', up)
+    }
+  }, [zoomTo, full])
+
+  useEffect(() => {
+    if (!full) return
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.stopPropagation(); setFull(false) } }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [full])
+
+  const body = (
+    <div className={`schematic-wrap ${full ? 'fullscreen glass' : ''}`}>
+      <div className="schematic-tools" role="toolbar" aria-label="Schematic view">
+        <button className="btn small icon" onClick={() => zoomTo(zoom / 1.25)} disabled={zoom <= ZOOM_MIN} aria-label="Zoom out">−</button>
+        <button className="btn small" onClick={() => zoomTo(1)} aria-label="Reset zoom" title="Reset zoom (Ctrl + wheel or pinch to zoom)">{Math.round(zoom * 100)}%</button>
+        <button className="btn small icon" onClick={() => zoomTo(zoom * 1.25)} disabled={zoom >= ZOOM_MAX} aria-label="Zoom in">＋</button>
+        <button className="btn small" onClick={() => setFull(!full)} aria-pressed={full}>{full ? '✕ Exit full screen' : '⤢ Full screen'}</button>
+      </div>
+      <div className="schematic-canvas" ref={canvasRef}>
+        <svg className="schematic" viewBox={`0 0 ${width} ${height}`} style={{ width: svgW, maxWidth: 'none', height: 'auto' }} role="img" aria-label="Electrical schematic">
+          <defs>
+            <pattern id="sch-grid" width="10" height="10" patternUnits="userSpaceOnUse">
+              <path d="M10 0H0V10" fill="none" stroke="rgba(255,255,255,0.035)" strokeWidth="1" />
+            </pattern>
+          </defs>
+          <rect width={width} height={height} fill="url(#sch-grid)" />
+
+          {links.map((l, k) => (
+            <SignalWire key={k} link={l} k={k} from={byRef(l.fromRef)!} to={byRef(l.toRef)!} channelX={channel0 + k * 12}
+              dim={hover !== null && hover !== l.fromRef && hover !== l.toRef} />
+          ))}
+
+          {placed.map((p) => (
+            <BlockView key={p.block.ref} p={p} railLabel={railLabel} strip={strips.find((s) => s.partId.toUpperCase() === p.block.ref)}
+              onHover={setHover} dim={hover !== null && hover !== p.block.ref && hover !== 'U1' && !links.some((l) => (l.fromRef === hover && l.toRef === p.block.ref) || (l.toRef === hover && l.fromRef === p.block.ref))} />
+          ))}
+        </svg>
+      </div>
       <div className="schematic-legend small">
         {model.rails.map((r) => <span key={r.id}><i style={{ background: railColor(r.volts) }} />{r.label}</span>)}
         <span><i style={{ background: '#7cc4ff' }} />signal</span>
@@ -89,6 +182,8 @@ export function Schematic({ model, strips }: { model: SchematicModel; strips: St
       </div>
     </div>
   )
+  // Full screen renders into <body>: glass panels use backdrop-filter, which would trap position: fixed.
+  return full ? <>{createPortal(body, document.body)}<p className="muted small pad">Schematic open full screen (Esc to close).</p></> : body
 }
 
 function BlockView({ p, railLabel, strip, onHover, dim }: {

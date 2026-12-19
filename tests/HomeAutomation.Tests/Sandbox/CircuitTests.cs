@@ -43,7 +43,7 @@ public class CircuitTests
     public void Twelve_volt_strip_on_a_five_volt_supply_is_an_error()
     {
         var plan = Circuit.Plan(Device("esp32-c6", "psu", 5, 10000, Strip("ws2815", 60)));
-        Assert.Contains(plan.Issues, i => i.Level == "error" && i.Message.Contains("need 12 V"));
+        Assert.Contains(plan.Issues, i => i.Level == "error" && i.Message.Contains("needs 12 V"));
     }
 
     [Fact]

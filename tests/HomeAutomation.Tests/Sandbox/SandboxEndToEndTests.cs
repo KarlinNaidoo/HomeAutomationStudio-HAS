@@ -47,8 +47,8 @@ public sealed class SandboxEndToEndTests : IAsyncLifetime
         Assert.Contains(_world.Mdns, m => m.Host == "hallway-sensor.local");
 
         // Sensor data arrives in the engine and tracks the simulated room within the parts' accuracy.
-        await Wait.UntilAsync(() => _hub.StateOf(hallway.HubId, "climate_temperature:measurement") is double, Boot, "temperature reported");
-        var reported = (double)_hub.StateOf(hallway.HubId, "climate_temperature:measurement")!;
+        await Wait.UntilAsync(() => _hub.StateOf(hallway.HubId, "hallway_temperature:measurement") is double, Boot, "temperature reported");
+        var reported = (double)_hub.StateOf(hallway.HubId, "hallway_temperature:measurement")!;
         Assert.InRange(reported, _world.Env.Room("hallway").Temperature - 2, _world.Env.Room("hallway").Temperature + 2);
 
         // The fresh board waits for Improv, then joins once given credentials.
@@ -98,12 +98,12 @@ public sealed class SandboxEndToEndTests : IAsyncLifetime
         var strip = Named("Lounge LED Strip");
         await Wait.UntilAsync(() => _hub.Registry.Get(strip.HubId)?.Online == true, Boot);
         strip.Config.SupplyMa = 1000;
-        await _hub.SendAsync(strip.HubId, "strip:on_off", true);
+        await _hub.SendAsync(strip.HubId, "led_strip:on_off", true);
         await Wait.UntilAsync(() => strip.SerialTail().Any(l => l.Contains("Brownout detector was triggered")), Boot, "brownout");
         Assert.Equal(1, strip.Brownouts);
         await Wait.UntilAsync(() => strip.Stage == Stage.Online, Boot, "back after the reset");
         // The rebooted strip comes back dark; the hub hears it once the node republishes its state.
-        await Wait.UntilAsync(() => Equals(_hub.StateOf(strip.HubId, "strip:on_off"), false), Boot, "hub sees the strip off after the reset");
+        await Wait.UntilAsync(() => Equals(_hub.StateOf(strip.HubId, "led_strip:on_off"), false), Boot, "hub sees the strip off after the reset");
     }
 
     [Fact]

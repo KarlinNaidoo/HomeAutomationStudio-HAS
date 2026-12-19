@@ -104,7 +104,9 @@ public class DeviceDesignTests
         d.Parts[0].Name = "Study";
         d.Parts[1].Name = "Study Motion";
         var e = DeviceDesign.Entities(d);
-        Assert.Equal(["climate_temperature", "climate_humidity", "motion"], e.Select(x => x.ObjectId));
+        // ESPHome derives the MQTT object id from the entity name; the sandbox keeps its own key for readings.
+        Assert.Equal(["study_temperature", "study_humidity", "study_motion"], e.Select(x => x.ObjectId));
+        Assert.Equal(["climate_temperature", "climate_humidity", "motion"], e.Select(x => x.Key));
         Assert.Equal(["Study Temperature", "Study Humidity", "Study Motion"], e.Select(x => x.Name));
     }
 }

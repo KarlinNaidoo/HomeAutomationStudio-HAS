@@ -9,6 +9,7 @@ export function TopBar({ world, connected, onAdd, run }: { world: WorldView; con
   const discovered = world.devices.filter((d) => d.hub?.discovered).length
   const { day, time } = formatSimTime(world.simTime)
   const hub = world.hub
+  const realNow = new Date().toLocaleString('en-ZA', { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false })
   return (
     <header className="topbar glass">
       <div className="brand">
@@ -19,9 +20,11 @@ export function TopBar({ world, connected, onAdd, run }: { world: WorldView; con
         </div>
       </div>
 
-      <div className="clock">
-        <span className="clock-time">{time}</span>
+      <div className="clock" title={`Simulated house clock${world.paused ? ' (paused)' : world.speed > 1 ? ` running at ${world.speed}×` : ''}. It drives sunlight and room climate and can differ from the real date. Real time: ${realNow}`}>
+        <span className="clock-label">Sim time{world.paused ? ' · paused' : world.speed > 1 ? ` · ${world.speed}×` : ''}</span>
+        <span className="clock-time" aria-label={`Simulated time ${time}, ${day}`}>{time}</span>
         <span className="muted small">{day} · {world.daylight > 0 ? '☀' : '☾'} {world.outdoor.toFixed(1)} °C outside</span>
+        <span className="small clock-real">Real: {realNow}</span>
       </div>
 
       <div className="speed" role="group" aria-label="Simulation speed">

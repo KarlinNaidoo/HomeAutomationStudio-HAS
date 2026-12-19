@@ -105,6 +105,10 @@ export default function Build3D({ config, plan, board, parts, device }: Props) {
       div.querySelector('strong')!.textContent = text
       div.querySelector('span')!.textContent = sub
       const o = new CSS2DObject(div)
+      // Labels on the far left (supply, converters) grow rightwards so they never clip at the stage edge,
+      // and the supply's sits higher than the converter's so the two don't pile up.
+      if (at.x < -3) o.center.set(0.1, 0.5)
+      if (at.x < -6) at = at.clone().add(new THREE.Vector3(0, 0.6, -0.4))
       o.position.copy(at)
       scene.add(o)
       labelObjs.push(o)

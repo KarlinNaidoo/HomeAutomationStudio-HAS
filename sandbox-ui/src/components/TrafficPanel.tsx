@@ -30,7 +30,7 @@ export function TrafficPanel({ live, world, focusDevice, onSelectDevice }: { liv
             <span className="dir" title={p.outbound ? 'Device → broker' : 'Broker → device (command)'}>{p.outbound ? '↑' : '↓'}</span>
             <span className="time mono small">{new Date(p.at).toLocaleTimeString('en-ZA', { hour12: false })}</span>
             <button className="who small" onClick={(e) => { e.stopPropagation(); onSelectDevice(p.deviceId) }}>{names[p.deviceId] ?? p.deviceId}</button>
-            <span className="topic mono">{p.topic}{p.retain && <span className="retain" title="Retained">R</span>}</span>
+            <span className="topic mono"><span className="topic-text">{p.topic}</span>{p.retain && <span className="badge-retained" title="Retained: the broker keeps this message and hands it to every new subscriber">retained</span>}</span>
             <span className="payload mono">{p.payload === '' ? '(empty: remove)' : open === p.seq ? pretty(p.payload) : p.payload}</span>
           </div>
         ))}

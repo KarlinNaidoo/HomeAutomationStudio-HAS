@@ -2,7 +2,9 @@ import { applyFeed, type Packet } from './lib/useWorld'
 import { pipelineSteps } from './components/Pipeline'
 import { lineLevel } from './components/SerialMonitor'
 import { autoPins } from './components/DeviceBuilder'
-import type { BoardSpec, Catalog, DeviceView, PartSpec, Schematic, StripPlan } from './lib/types'
+import { newPartIdentity, powerProblems, repinForBoard, suggestSupply } from './lib/builder'
+import type { DesignCheck } from './lib/types'
+import type { BoardSpec, Catalog, DeviceView, PartConfig, PartSpec, Schematic, StripPlan } from './lib/types'
 import { ledTint, stripProfile, stripState } from './lib/circuit'
 import { layoutSchematic } from './components/Schematic'
 import { supplyId } from './components/SupplyPicker'
@@ -88,6 +90,62 @@ describe('auto wiring', () => {
     const used = [{ id: 'a', part: 'x', name: 'a', pins: { data: 'GPIO4' }, options: {} }, { id: 'b', part: 'x', name: 'b', pins: { data: 'GPIO5' }, options: {} }]
     expect(autoPins(board, relay, used, catalog)).toEqual({})
   })
+
+  it('never lands on a pin a 1-Wire or I2C part already uses, but shares the same bus', () => {
+    const probe = part({ id: 'ds18b20', interface: 'OneWire', pinRoles: ['data'] })
+    const sht = part({ id: 'sht40', interface: 'I2c', pinRoles: ['sda', 'scl'] })
+    const cat: Catalog = { boards: [board], parts: [probe, sht, part({ id: 'x' })], supplies: [] }
+    const onWire = [{ id: 'temp', part: 'ds18b20', name: 't', pins: { data: 'GPIO4' }, options: {} }]
+    expect(autoPins(board, part({}), onWire, cat)).toEqual({ data: 'GPIO5' })
+    expect(autoPins(board, probe, onWire, cat)).toEqual({ data: 'GPIO4' })
+    const onI2c = [{ id: 'c', part: 'sht40', name: 'c', pins: { sda: 'GPIO4', scl: 'GPIO5' }, options: {} }]
+    expect(autoPins(board, part({}), onI2c, cat)).toEqual({ data: 'GPIO34' })
+    expect(autoPins(board, sht, onI2c, cat)).toEqual({ sda: 'GPIO4', scl: 'GPIO5' })
+  })
+
+  it('re-pins parts whose pins are missing or wrong on a new board', () => {
+    const cat: Catalog = { boards: [board], parts: [part({ id: 'x' }), part({ id: 'soil', interface: 'Adc', pinRoles: ['aout'] })], supplies: [] }
+    const parts: PartConfig[] = [
+      { id: 'a', part: 'x', name: 'a', pins: { data: 'GPIO5' }, options: {} },
+      { id: 'b', part: 'x', name: 'b', pins: { data: 'GPIO99' }, options: {} },
+      { id: 'c', part: 'soil', name: 'c', pins: { aout: 'GPIO4' }, options: {} },
+    ]
+    const out = repinForBoard(board, parts, cat)
+    expect(out[0].pins).toEqual({ data: 'GPIO5' })
+    expect(out[1].pins).toEqual({ data: 'GPIO4' })
+    expect(out[2].pins).toEqual({ aout: 'GPIO34' })
+  })
+
+  it('gives parts friendly names and ids that start with a letter', () => {
+    const relay = part({ id: 'relay', name: '5 V relay module (SRD-05VDC)', category: 'actuator', interface: 'Relay' })
+    expect(newPartIdentity(relay, [])).toEqual({ id: 'relay', name: 'Relay' })
+    expect(newPartIdentity(relay, [{ id: 'relay', part: 'relay', name: 'Relay', pins: {}, options: {} }])).toEqual({ id: 'relay_2', name: 'Relay 2' })
+    expect(newPartIdentity(part({ id: 'soil', name: 'Capacitive soil moisture v1.2' }), []).name).toBe('Soil moisture')
+    expect(newPartIdentity(part({ id: '5v-thing', name: '5 V thing' }), []).id).toMatch(/^[a-z]/)
+  })
+})
+
+describe('power checks', () => {
+  const check = (peakMa: number, supplyMa: number, issues: DesignCheck['issues'] = []): DesignCheck => ({
+    issues, power: { idleMa: 0, peakMa, supplyMa, summary: '' }, entities: [], config: '',
+    circuit: { supply: '', rails: [], bom: [], strips: [], issues: [], schematic: { rails: [], blocks: [], links: [] } },
+  })
+  const options = [
+    { id: 'usb-1', kind: 'usb', volts: 5, ma: 1000, label: '' },
+    { id: 'usb-3', kind: 'usb', volts: 5, ma: 3000, label: '' },
+    { id: 'psu5-7', kind: 'psu', volts: 5, ma: 7000, label: '' },
+  ]
+  it('flags a supply that is too small and suggests the smallest one that fits', () => {
+    const c = check(4000, 1000)
+    expect(powerProblems(c)).toHaveLength(1)
+    expect(suggestSupply(c, options, { supplyKind: 'usb', supplyVolts: 5, supplyMa: 1000 })?.id).toBe('psu5-7')
+    expect(powerProblems(check(400, 1000))).toEqual([])
+    expect(suggestSupply(check(400, 1000), options, { supplyKind: 'usb', supplyVolts: 5, supplyMa: 1000 })).toBeNull()
+  })
+  it('counts error-level supply issues', () => {
+    expect(powerProblems(check(100, 1000, [{ level: 'error', message: 'A 3.7 V supply is too low for the 5 V loads.' }]))).toHaveLength(1)
+    expect(powerProblems(check(100, 1000, [{ level: 'error', message: 'GPIO6 is a flash pin.' }]))).toEqual([])
+  })
 })
 
 describe('circuit helpers', () => {
@@ -97,9 +155,11 @@ describe('circuit helpers', () => {
   }
 
   it('drops voltage along a strip fed from one end, less with more feeds', () => {
+    // Centre-fed: highest at the feed point, lowest at both ends (I*R*L/8 per section).
     const one = stripProfile(strip, 1)
-    expect(one[0].v).toBeCloseTo(4.9, 2)
-    expect(one[one.length - 1].v).toBeCloseTo(4.9 - 2.7, 1)
+    expect(Math.max(...one.map((p) => p.v))).toBeCloseTo(4.9, 2)
+    expect(one[0].v).toBeCloseTo(3.33, 1)
+    expect(one[one.length - 1].v).toBeCloseTo(3.33, 1)
     const three = stripProfile({ ...strip, feeds: 3, feedAtM: [0, 1.67, 3.33] }, 1)
     expect(Math.min(...three.map((p) => p.v))).toBeGreaterThan(4.5)
     expect(stripProfile(strip, 0).every((p) => p.v === 5)).toBe(true)

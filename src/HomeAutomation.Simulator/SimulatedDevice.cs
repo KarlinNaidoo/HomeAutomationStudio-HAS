@@ -29,8 +29,11 @@ public abstract class SimulatedDevice : IAsyncDisposable
 
     protected void Print(string line) => Serial?.Invoke(line);
 
+    // Replaced from several threads (connect, power cut, dispose, publishing): always read it once into a local.
     private IMqttClient? _client;
     private readonly SemaphoreSlim _publishLock = new(1, 1);
+    private Func<MqttApplicationMessageReceivedEventArgs, Task>? _onMessage;
+    private Func<MqttClientDisconnectedEventArgs, Task>? _onDisconnected;
 
     public abstract string ClientId { get; }
     protected abstract (string Topic, string Payload) LastWill { get; }
@@ -40,14 +43,14 @@ public abstract class SimulatedDevice : IAsyncDisposable
     public TimeSpan ResponseDelay { get; set; } = TimeSpan.Zero;
 
     /// <summary>Connected, subscribed to its command topics and announced: commands sent now will be heard.</summary>
-    public bool IsConnected => _client?.IsConnected == true && _session == _client;
-    private IMqttClient? _session;
+    public bool IsConnected { get { var c = _client; return c?.IsConnected == true && ReferenceEquals(_session, c); } }
+    private volatile IMqttClient? _session;
 
     /// <summary>When true the device reconnects and re-announces itself after losing the broker, like real firmware.</summary>
     public bool AutoReconnect { get; set; }
     private string? _host;
     private int _port;
-    private bool _disposed;
+    private volatile bool _disposed;
     public int CommandsReceived => _commands;
     private int _commands;
 
@@ -55,10 +58,9 @@ public abstract class SimulatedDevice : IAsyncDisposable
     {
         _host = host;
         _port = port;
-        _client?.Dispose();
         var client = new MqttClientFactory().CreateMqttClient();
-        _client = client;
-        client.ApplicationMessageReceivedAsync += async e =>
+        Retire(Interlocked.Exchange(ref _client, client));
+        _onMessage = async e =>
         {
             Interlocked.Increment(ref _commands);
             var payloadText = Encoding.UTF8.GetString(e.ApplicationMessage.Payload.ToArray());
@@ -66,7 +68,7 @@ public abstract class SimulatedDevice : IAsyncDisposable
             if (ResponseDelay > TimeSpan.Zero) await Task.Delay(ResponseDelay).ConfigureAwait(false);
             await OnCommandAsync(e.ApplicationMessage.Topic, payloadText).ConfigureAwait(false);
         };
-        client.DisconnectedAsync += e =>
+        _onDisconnected = e =>
         {
             if (e.ClientWasConnected && !_disposed && ReferenceEquals(_client, client))
                 ConnectionLost?.Invoke();
@@ -75,7 +77,19 @@ public abstract class SimulatedDevice : IAsyncDisposable
                 _ = Task.Run(() => ReconnectLoopAsync(client));
             return Task.CompletedTask;
         };
+        client.ApplicationMessageReceivedAsync += _onMessage;
+        client.DisconnectedAsync += _onDisconnected;
         await SessionStartAsync(client, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>Unhooks and disposes a client that is no longer the device's session (no DISCONNECT: looks like a drop).</summary>
+    private void Retire(IMqttClient? old)
+    {
+        if (old is null) return;
+        if (_onMessage is not null) old.ApplicationMessageReceivedAsync -= _onMessage;
+        if (_onDisconnected is not null) old.DisconnectedAsync -= _onDisconnected;
+        if (ReferenceEquals(_session, old)) _session = null;
+        try { old.Dispose(); } catch { /* already gone */ }
     }
 
     private async Task SessionStartAsync(IMqttClient client, CancellationToken ct)
@@ -127,15 +141,25 @@ public abstract class SimulatedDevice : IAsyncDisposable
         await _publishLock.WaitAsync().ConfigureAwait(false);
         try
         {
+            var client = _client;
+            if (client is not { IsConnected: true }) return;
             Traffic?.Invoke(new MqttTraffic(true, topic, payload, retain));
-            await _client.PublishAsync(new MqttApplicationMessageBuilder()
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            await client.PublishAsync(new MqttApplicationMessageBuilder()
                 .WithTopic(topic).WithPayload(payload).WithRetainFlag(retain)
-                .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce).Build()).ConfigureAwait(false);
+                .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce).Build(), timeout.Token).ConfigureAwait(false);
         }
+        catch (ObjectDisposedException) { /* power cut while publishing */ }
         finally
         {
             _publishLock.Release();
         }
+    }
+
+    /// <summary>Publishes empty retained payloads to remove stale retained topics (e.g. discovery from an older naming scheme).</summary>
+    public async Task ClearRetainedAsync(IEnumerable<string> topics)
+    {
+        foreach (var t in topics) await PublishAsync(t, "", retain: true).ConfigureAwait(false);
     }
 
     /// <summary>Factory reset: removes the device's retained discovery so the hub forgets it.</summary>
@@ -147,23 +171,47 @@ public abstract class SimulatedDevice : IAsyncDisposable
     /// <summary>Drops the TCP connection without a clean disconnect so the broker fires the last-will.</summary>
     public async Task PowerCutAsync()
     {
-        if (_client is null) return;
-        // Disposing without DISCONNECT makes the broker treat it as an unexpected drop.
-        var client = _client;
-        _client = null;
-        client.Dispose();
-        await Task.CompletedTask;
+        var client = Interlocked.Exchange(ref _client, null);
+        if (client is null) return;
+        // Let an in-flight publish finish (bounded) so we don't dispose under it.
+        var locked = await _publishLock.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+        try
+        {
+            // Disposing without DISCONNECT makes the broker treat it as an unexpected drop.
+            Retire(client);
+        }
+        finally
+        {
+            if (locked) _publishLock.Release();
+        }
     }
 
     public async ValueTask DisposeAsync()
     {
         _disposed = true;
-        if (_client is { IsConnected: true })
+        var client = Interlocked.Exchange(ref _client, null);
+        if (client is not null)
         {
-            try { await _client.DisconnectAsync(new MqttClientDisconnectOptionsBuilder().WithReason(MqttClientDisconnectOptionsReason.DisconnectWithWillMessage).Build()).ConfigureAwait(false); }
-            catch { /* best effort */ }
+            var locked = await _publishLock.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            try
+            {
+                if (client.IsConnected)
+                {
+                    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                    try { await client.DisconnectAsync(new MqttClientDisconnectOptionsBuilder().WithReason(MqttClientDisconnectOptionsReason.DisconnectWithWillMessage).Build(), timeout.Token).ConfigureAwait(false); }
+                    catch { /* best effort */ }
+                }
+                Retire(client);
+            }
+            finally
+            {
+                if (locked) _publishLock.Release();
+            }
         }
-        _client?.Dispose();
+        // The owner is done with this firmware: drop its subscribers so nothing leaks into the next instance.
+        Serial = null;
+        Traffic = null;
+        ConnectionLost = null;
         GC.SuppressFinalize(this);
     }
 }

@@ -32,10 +32,16 @@ export function HouseMap({ world, selectedDevice, selectedRoom, onSelectDevice, 
         <span className="muted small">Click a room for its climate, a chip for its device.</span>
         <button className="btn small ghost" onClick={addRoom}>＋ Room</button>
       </div>
-      <div className="floorplan" style={{ gridTemplateColumns: `repeat(${cols}, 1fr)`, gridTemplateRows: `repeat(${rows}, minmax(54px, 1fr))` }}>
+      <div className="floorplan" style={{ gridTemplateColumns: `repeat(${cols}, 1fr)`, gridTemplateRows: `repeat(${rows}, minmax(54px, auto))` }}>
         {world.rooms.map((r) => {
           const devices = world.devices.filter((d) => d.config.roomId === r.config.id)
           const glow = Math.min(1, r.lux / 500)
+          // Rows grow to fit the chips; very full rooms show the first few (selected one always) and a "+N more" chip.
+          const cap = Math.max(3, r.config.w * r.config.h * 2)
+          let shown = devices.length > cap + 1 ? devices.slice(0, cap) : devices
+          const sel = devices.find((d) => d.id === selectedDevice)
+          if (sel && !shown.includes(sel)) shown = [...shown.slice(0, cap - 1), sel]
+          const hidden = devices.length - shown.length
           return (
             <div
               key={r.config.id}
@@ -51,9 +57,13 @@ export function HouseMap({ world, selectedDevice, selectedRoom, onSelectDevice, 
                 {r.occupants.map((p) => <span key={p} className="person" title={p}>{p[0]}</span>)}
               </div>
               <div className="chips">
-                {devices.map((d) => (
+                {shown.map((d) => (
                   <DeviceChip key={d.id} d={d} world={world} selected={selectedDevice === d.id} onClick={(e) => { e.stopPropagation(); onSelectDevice(d.id) }} />
                 ))}
+                {hidden > 0 && (
+                  <button className="chip more" title={devices.filter((d) => !shown.includes(d)).map((d) => d.config.name).join(', ')}
+                    onClick={(e) => { e.stopPropagation(); onSelectRoom(r.config.id) }}>+{hidden} more</button>
+                )}
               </div>
               <span className="room-lux muted small">{Math.round(r.lux)} lx</span>
             </div>
