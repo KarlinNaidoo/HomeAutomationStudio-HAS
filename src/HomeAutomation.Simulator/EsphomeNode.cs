@@ -66,6 +66,9 @@ public sealed class EsphomeNode : SimulatedDevice
     public string Manufacturer { get; }
     public string Software { get; }
 
+    /// <summary>ESPHome's <c>esphome: area:</c>; published as the discovery device's suggested_area ("sa") so the hub can place it.</summary>
+    public string? SuggestedArea { get; set; }
+
     /// <summary>Formats log lines (level, tag, message). Defaults to ESPHome's serial log format.</summary>
     public Func<char, string, string, string> LogFormat { get; set; } =
         (level, tag, message) => $"[{DateTime.Now:HH:mm:ss}][{level}][{tag}]: {message}";
@@ -140,6 +143,7 @@ public sealed class EsphomeNode : SimulatedDevice
             ["mf"] = Manufacturer,
             ["cns"] = new JsonArray(new JsonArray("mac", Mac.ToLowerInvariant())),
         };
+        if (!string.IsNullOrWhiteSpace(SuggestedArea)) dev["sa"] = SuggestedArea;
         foreach (var c in _components.Values)
         {
             var cfg = new JsonObject

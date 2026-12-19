@@ -36,6 +36,8 @@ public sealed class VirtualDevice : IAsyncDisposable
     private Task? _pump;
     private volatile bool _rebootRequested;
     private volatile bool _mqttLost;
+    // Set while a re-flash clears the old discovery and shuts the old firmware down; cleared by the reboot it ends in.
+    private volatile bool _handingOver;
     private volatile string? _brownoutReason;
     private DateTimeOffset _lastTele = DateTimeOffset.MinValue;
     private volatile DesignCache? _design;
@@ -214,6 +216,7 @@ public sealed class VirtualDevice : IAsyncDisposable
                 }
                 var reason = _brownoutReason is not null ? "BROWNOUT_RST" : _rebootRequested ? "SW_CPU_RESET" : "POWERON_RESET";
                 _rebootRequested = false;
+                _handingOver = false;
                 _brownoutReason = null;
                 await ShutdownAsync(powerCut: true).ConfigureAwait(false);
                 lock (_stateLock) _reached.Clear();
@@ -306,6 +309,7 @@ public sealed class VirtualDevice : IAsyncDisposable
         while (true)
         {
             if (Interrupted) return;
+            if (_handingOver) { if (!await WaitAsync(0.1, ct)) return; continue; }
             if (!WifiUp()) { WifiLostLog(); goto wifi; }
             SetStage(Stage.MqttConnecting, $"{_world.Options.MqttHost}:{_world.Options.MqttPort}");
             MqttLog("connecting");
@@ -349,6 +353,8 @@ public sealed class VirtualDevice : IAsyncDisposable
                     WifiLostLog();
                     goto wifi;
                 }
+                // A re-flash is shutting the old firmware down on purpose: wait for its reboot, never reconnect the old one.
+                if (_handingOver) continue;
                 if (!_world.Config.Network.BrokerReachable || _mqttLost || Firmware?.IsConnected != true)
                 {
                     await DropConnectionAsync().ConfigureAwait(false);
@@ -432,7 +438,7 @@ public sealed class VirtualDevice : IAsyncDisposable
                 "sonoff-b05" => SonoffModel.RgbBulb,
                 _ => SonoffModel.BasicR2,
             };
-            var s = new TasmotaSonoff(NodeName, Config.Mac, model, Config.Name) { ExternalEnergyAccounting = true };
+            var s = new TasmotaSonoff(NodeName, Config.Mac, model, Config.Name) { ExternalEnergyAccounting = true, TimeSource = () => _world.SimClock };
             s.AddEnergyKwh(Config.EnergyKwh - s.EnergyTotalKwh);
             s.PowerChanged += (_, _) => _world.Nudge();
             fw = s;
@@ -462,6 +468,7 @@ public sealed class VirtualDevice : IAsyncDisposable
                 pi ? "Raspberry Pi Ltd" : "espressif", pi ? "has-pi-agent 0.1.0" : $"esphome v{EsphomeNode.EsphomeVersion}");
             if (pi) node.LogFormat = (level, tag, msg) => $"{DateTime.Now:MMM dd HH:mm:ss} {NodeName} has-agent[412]: {(level switch { 'E' => "ERROR", 'W' => "WARNING", 'D' => "DEBUG", _ => "INFO" })} {tag}: {msg}";
             node.OutputChanged += _ => _world.Nudge();
+            node.SuggestedArea = _world.Config.Rooms.FirstOrDefault(r => r.Id == Config.RoomId)?.Name;
             fw = node;
         }
         return fw;
@@ -710,26 +717,59 @@ public sealed class VirtualDevice : IAsyncDisposable
 
     // ---------------------------------------------------------------- actions
 
-    /// <summary>Removes the retained discovery (as a re-flash or factory reset does), then reboots; in order, off the world lock.</summary>
-    public void ClearDiscoveryThenReboot()
+    /// <summary>
+    /// Re-flash (or factory reset): removes the old firmware's retained discovery, then reboots into the new one; in order,
+    /// off the world lock. A re-flash clears only the topics the new firmware won't publish again (old minus new), so the
+    /// hub updates the device instead of removing and re-adding it; a factory reset (<paramref name="all"/>) clears them all.
+    /// While this runs the life thread is told it is handing over, so the clean disconnect isn't taken for a lost broker
+    /// (which would reconnect the OLD firmware and re-announce what was just cleared).
+    /// </summary>
+    public void ClearDiscoveryThenReboot(bool all = false)
     {
+        _handingOver = true;
         // One work item: the reboot can't start while the old discovery is still being cleared, and always follows it.
         Enqueue(async ct =>
         {
             try
             {
-                if (Firmware is { IsConnected: true } f)
+                var old = Firmware;
+                if (old is null) return;
+                HashSet<string> keep = all ? [] : NewDiscoveryTopics();
+                var stale = old.DiscoveryTopics.Where(t => !keep.Contains(t)).ToList();
+                if (old.IsConnected)
                 {
-                    await f.ClearDiscoveryAsync(ct).ConfigureAwait(false);
-                    // Like ESPHome's shutdown before a reflash: publish 'offline' and disconnect cleanly.
-                    await f.ShutdownCleanlyAsync(ct).ConfigureAwait(false);
+                    try
+                    {
+                        await old.ClearRetainedAsync(stale, ct).ConfigureAwait(false);
+                        // Like ESPHome's shutdown before a reflash: publish 'offline' and disconnect cleanly.
+                        await old.ShutdownCleanlyAsync(ct).ConfigureAwait(false);
+                        return;
+                    }
+                    catch (Exception) when (!ct.IsCancellationRequested) { await old.PowerCutAsync().ConfigureAwait(false); }
                 }
+                // Offline (or the session dropped part-way): clear from a short-lived client of our own if the broker is reachable.
+                if (stale.Count > 0 && _world.Config.Network.BrokerReachable)
+                    await SimulatedDevice.ClearRetainedWithTemporaryClientAsync(_world.Options.MqttHost, _world.Options.MqttPort,
+                        old.ClientId + "-reflash", stale, ct).ConfigureAwait(false);
             }
             finally
             {
                 Reboot();
             }
         }, budget: WorkBudget);
+    }
+
+    /// <summary>Discovery topics the firmware for the current configuration will publish.</summary>
+    private HashSet<string> NewDiscoveryTopics()
+    {
+        try
+        {
+            var fresh = BuildFirmware();
+            var topics = fresh.DiscoveryTopics.ToHashSet(StringComparer.Ordinal);
+            _ = fresh.DisposeAsync().AsTask();
+            return topics;
+        }
+        catch (Exception) { return []; }
     }
 
     public Task<string?> ActAsync(string action, Dictionary<string, string>? args, HouseEnvironment env) => Task.FromResult(Act(action, args, env));
@@ -776,7 +816,7 @@ public sealed class VirtualDevice : IAsyncDisposable
                 Config.Provisioned = false;
                 Config.WifiSsid = null;
                 Config.WifiPassword = null;
-                ClearDiscoveryThenReboot();
+                ClearDiscoveryThenReboot(all: true);
                 return null;
             default:
                 return $"Unknown action '{action}'.";
@@ -895,9 +935,15 @@ public sealed class VirtualDevice : IAsyncDisposable
             }
         }
         foreach (var issue in Design.Issues.Where(i => i.Level == "error"))
+        {
+            // Only wiring/config errors are something the firmware itself would complain about; power and safety problems
+            // are the sandbox's electrical checks, so they are tagged as such rather than as a config error.
             yield return Config.Firmware == "pi-agent"
-                ? $"{DateTime.Now:MMM dd HH:mm:ss} {NodeName} has-agent[412]: ERROR config: {issue.Message}"
-                : $"[{Clock}][E][component:{issue.PartId ?? "config"}]: {issue.Message}";
+                ? $"{DateTime.Now:MMM dd HH:mm:ss} {NodeName} has-agent[412]: {(issue.Category == "safety" ? "CRITICAL safety" : issue.Category == "power" ? "ERROR power" : "ERROR config")}: {issue.Message}"
+                : issue.Category is "safety" or "power"
+                    ? $"[{Clock}][E][sandbox.{issue.Category}]: {issue.Message}"
+                    : $"[{Clock}][E][component:{issue.PartId ?? "config"}]: {issue.Message}";
+        }
         foreach (var p in Config.Parts)
         {
             var spec = Catalog.Part(p.Part);
@@ -1083,17 +1129,21 @@ public sealed class VirtualDevice : IAsyncDisposable
             {
                 try
                 {
+                    // Throws if the session drops part-way, so the fallback below runs instead of leaving topics behind.
                     await fw.ClearRetainedAsync(topics, cts.Token).ConfigureAwait(false);
                     await fw.DisconnectQuietlyAsync().ConfigureAwait(false); // no last-will: it would re-create the availability topic
                     cleared = true;
                 }
-                catch (Exception) when (!cts.IsCancellationRequested) { /* fall back to a temporary client */ }
+                catch (Exception) { /* dropped, failed or over budget: fall back to a temporary client */ }
             }
             if (!cleared)
             {
-                if (fw is not null) { try { await fw.PowerCutAsync().ConfigureAwait(false); } catch { } }
+                // Leave without the last-will (it would re-create the availability topic), then clear from a client of our own.
+                if (fw is not null) { try { await fw.DisconnectQuietlyAsync().ConfigureAwait(false); } catch { } }
+                // The fallback still runs when the first attempt used up the budget: give it a short budget of its own.
+                using var fallback = cts.IsCancellationRequested ? new CancellationTokenSource(TimeSpan.FromSeconds(3)) : CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
                 await SimulatedDevice.ClearRetainedWithTemporaryClientAsync(_world.Options.MqttHost, _world.Options.MqttPort,
-                    source.ClientId + "-retire", topics, cts.Token).ConfigureAwait(false);
+                    source.ClientId + "-retire", topics, fallback.Token).ConfigureAwait(false);
             }
         }
         catch (Exception) { /* broker unreachable: nothing more we can do */ }

@@ -1,4 +1,4 @@
-import type { BoardSpec, Catalog, DesignCheck, PartConfig, PartSpec, PinInfo, SupplyOption } from './types'
+import type { BoardSpec, Catalog, DesignCheck, DesignIssue, PartConfig, PartSpec, PinInfo, SupplyOption } from './types'
 import { fmtAmps } from './format'
 
 export const has = (p: PinInfo, flag: string) => p.flags.split(', ').includes(flag)
@@ -112,18 +112,58 @@ export function newPartIdentity(spec: PartSpec, parts: PartConfig[]) {
   return { id, name }
 }
 
+/** Every issue in a check once: check.issues already repeats the circuit plan's issues, so dedupe by level + message. */
+export function allIssues(check: DesignCheck | null): DesignIssue[] {
+  if (!check) return []
+  const seen = new Set<string>()
+  return [...check.issues, ...(check.circuit?.issues ?? [])].filter((i) => {
+    const k = `${i.level}\u0000${i.message}`
+    if (seen.has(k)) return false
+    seen.add(k)
+    return true
+  })
+}
+
+/** Older sandboxes send neither code nor category: guess power issues from the wording. */
+const legacyPower = (i: DesignIssue) => (i.level === 'error' && /suppl|power|brown|volt|psu|cell|\d\s?V\b/i.test(i.message)) || /brown ?out/i.test(i.message)
+
 /** Error-level power problems in a design check (supply too small, wrong voltage, brown-outs). */
 export function powerProblems(check: DesignCheck | null) {
   if (!check) return []
-  const issues = [...check.issues, ...(check.circuit?.issues ?? [])]
+  const issues = allIssues(check)
   const msgs = issues
-    .filter((i) => (i.level === 'error' && /suppl|power|brown|volt|psu|cell|\d\s?V\b/i.test(i.message)) || (/brown ?out/i.test(i.message)))
+    .filter((i) => (i.category ? i.level === 'error' && i.category === 'power' : !i.code && legacyPower(i)))
     .map((i) => i.message)
-  if (check.power.supplyMa > 0 && check.power.peakMa > check.power.supplyMa) {
+  const overPeak = check.power.supplyMa > 0 && check.power.peakMa > check.power.supplyMa
+  // The backend's own "supply too small" issue already says this, in its words.
+  if (overPeak && !issues.some((i) => i.code === 'supply.too-small')) {
     msgs.unshift(`Peak draw ${fmtAmps(check.power.peakMa / 1000)} is more than the ${fmtAmps(check.power.supplyMa / 1000)} supply can give.`)
   }
   return [...new Set(msgs)]
 }
+
+/** Error-level safety problems (mains wiring, a power meter at mains potential), from the issue category. */
+export function safetyProblems(check: DesignCheck | null) {
+  return [...new Set(allIssues(check).filter((i) => i.level === 'error' && i.category === 'safety').map((i) => i.message))]
+}
+
+/** Error-level wiring issues for the builder footer: category "wiring", or any error with no category (older sandboxes). */
+export function wiringErrorCount(check: DesignCheck | null) {
+  return allIssues(check).filter((i) => i.level === 'error' && (i.category ? i.category === 'wiring' : true)).length
+}
+
+/** What a Flash press must confirm first, in order: safety, then power. Empty means flash straight away. */
+export function flashConfirmations(check: DesignCheck | null, isProduct = false): FlashConfirm[] {
+  if (isProduct) return []
+  const out: FlashConfirm[] = []
+  const safety = safetyProblems(check)
+  if (safety.length) out.push({ kind: 'safety', reasons: safety })
+  const power = powerProblems(check)
+  if (power.length) out.push({ kind: 'power', reasons: power })
+  return out
+}
+
+export interface FlashConfirm { kind: 'safety' | 'power'; reasons: string[] }
 
 /** What the backend planner suggests (newer sandboxes): a catalog supply plus why. All fields optional. */
 export interface PlannedSupply extends Partial<SupplyOption> {

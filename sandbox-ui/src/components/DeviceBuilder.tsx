@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../lib/api'
 import type { BoardSpec, Catalog, DesignCheck, DeviceConfig, DeviceView, PartConfig, PartSpec, WorldView } from '../lib/types'
-import { autoPins, has, newPartIdentity, powerProblems, repinForBoard, slug, suggestSupply } from '../lib/builder'
+import { autoPins, flashConfirmations, has, newPartIdentity, repinForBoard, slug, suggestSupply, wiringErrorCount, type FlashConfirm } from '../lib/builder'
 import { entityKindLabel, optionLabel } from '../lib/format'
 import { roomOptionLabel } from '../lib/rooms'
 import { ConfirmDialog } from './ConfirmDialog'
@@ -35,11 +35,15 @@ export function DeviceBuilder({ catalog, world, device, roomId, onClose, onSaved
   const [parts, setParts] = useState<PartConfig[]>(device?.config.parts ?? [])
   const [fresh, setFresh] = useState(false)
   const [check, setCheck] = useState<DesignCheck | null>(null)
+  // The draft the current check was computed for: Flash only trusts a check of exactly what is on screen.
+  const [checkedFor, setCheckedFor] = useState<string | null>(null)
+  const [checking, setChecking] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [picker, setPicker] = useState(false)
   const [boardPicked, setBoardPicked] = useState(false)
-  const [confirmPower, setConfirmPower] = useState(false)
+  // Confirmations still to answer before flashing, with their reasons frozen when Flash was pressed.
+  const [confirms, setConfirms] = useState<FlashConfirm[]>([])
   const [confirmDiscard, setConfirmDiscard] = useState(false)
 
   // Unsaved changes: anything the user edited since the builder opened.
@@ -63,10 +67,12 @@ export function DeviceBuilder({ catalog, world, device, roomId, onClose, onSaved
     parts: board.isProduct ? [] : parts, ...supply, powered: true, provisioned: true,
   }), [device, name, room, boardId, firmware, parts, supply, board.isProduct])
 
+  const draftKey = JSON.stringify(draft)
   useEffect(() => {
-    const t = setTimeout(() => api.check(draft).then(setCheck).catch(() => {}), 200)
-    return () => clearTimeout(t)
-  }, [draft])
+    let live = true
+    const t = setTimeout(() => api.check(draft).then((c) => { if (live) { setCheck(c); setCheckedFor(draftKey) } }).catch(() => {}), 200)
+    return () => { live = false; clearTimeout(t) }
+  }, [draft, draftKey])
 
   const addPart = (spec: PartSpec) => {
     const { id, name: partName } = newPartIdentity(spec, parts)
@@ -98,11 +104,33 @@ export function DeviceBuilder({ catalog, world, device, roomId, onClose, onSaved
     }
   }
 
-  const errors = check?.issues.filter((i) => i.level === 'error').length ?? 0
-  const power = board.isProduct ? [] : powerProblems(check)
+  const errors = wiringErrorCount(check)
   const suggested = board.isProduct ? null : suggestSupply(check, catalog.supplies, supply)
   const useSuggested = () => { if (suggested) setSupply({ supplyKind: suggested.kind, supplyVolts: suggested.volts, supplyMa: suggested.ma }) }
-  const flash = () => { if (power.length > 0) setConfirmPower(true); else save() }
+  const flash = async () => {
+    // Decide on a check of the design as it is now: a pending or stale one is fetched again first.
+    let current = check
+    if (checkedFor !== draftKey || !current) {
+      setChecking(true)
+      try {
+        current = await api.check(draft)
+        setCheck(current)
+        setCheckedFor(draftKey)
+      } catch {
+        current = null
+      } finally {
+        setChecking(false)
+      }
+    }
+    const steps = flashConfirmations(current, board.isProduct)
+    if (steps.length > 0) setConfirms(steps); else save()
+  }
+  const confirmNext = () => {
+    const rest = confirms.slice(1)
+    setConfirms(rest)
+    if (rest.length === 0) save()
+  }
+  const ask = confirms[0]
   const groups = ['Dev boards', 'Raspberry Pi', 'Sonoff (Tasmota)'] as const
   const groupOf = (b: BoardSpec) => (b.isProduct ? groups[2] : b.family === 'rpi' ? groups[1] : groups[0])
 
@@ -120,6 +148,7 @@ export function DeviceBuilder({ catalog, world, device, roomId, onClose, onSaved
                 <h4>{g}</h4>
                 {catalog.boards.filter((b) => groupOf(b) === g).map((b) => (
                   <button key={b.id} className={`board-card ${b.id === boardId ? 'on' : ''}`} disabled={editing && b.isProduct !== board.isProduct}
+                    aria-label={`${b.name}: ${b.summary}`} aria-pressed={b.id === boardId}
                     onClick={() => {
                       setBoardId(b.id)
                       setBoardPicked(true)
@@ -265,7 +294,7 @@ export function DeviceBuilder({ catalog, world, device, roomId, onClose, onSaved
           {!error && errors === 0 && <span />}
           {!error && errors > 0 && <span className="muted small">{errors} wiring error{errors > 1 ? 's' : ''}: the board will log them at boot, like real firmware.</span>}
           <button className="btn ghost" onClick={requestClose}>Cancel</button>
-          <button className="btn primary" disabled={saving || !name.trim() || !room} onClick={flash}>{editing ? 'Flash & reboot' : 'Flash & power on'}</button>
+          <button className="btn primary" disabled={saving || checking || !name.trim() || !room} onClick={flash}>{checking ? 'Checking…' : editing ? 'Flash & reboot' : 'Flash & power on'}</button>
         </div>
       </div>
       {confirmDiscard && (
@@ -280,16 +309,32 @@ export function DeviceBuilder({ catalog, world, device, roomId, onClose, onSaved
           <p className="muted">{editing ? `Your changes to ${device!.config.name} haven't been flashed. The board keeps its current wiring.` : 'Nothing has been flashed yet; the parts you added will be lost.'}</p>
         </ConfirmDialog>
       )}
-      {confirmPower && (
+      {ask?.kind === 'safety' && ask.reasons.length > 0 && (
         <ConfirmDialog
+          key="safety"
+          title="This build switches mains: flash anyway?"
+          confirmLabel={confirms.length > 1 ? 'Continue' : editing ? 'Flash & reboot anyway' : 'Flash & power on anyway'}
+          danger
+          onCancel={() => setConfirms([])}
+          onConfirm={confirmNext}
+        >
+          <p>Part of this build sits at mains voltage. In the sandbox nothing can hurt you, but a real board wired like this can:</p>
+          <ul className="small">{ask.reasons.map((r) => <li key={r}>{r}</li>)}</ul>
+          <p className="small muted">Mains wiring belongs in a closed enclosure, done or checked by a qualified electrician.</p>
+        </ConfirmDialog>
+      )}
+      {ask?.kind === 'power' && ask.reasons.length > 0 && (
+        <ConfirmDialog
+          key="power"
           title="Power problem: flash anyway?"
           confirmLabel={editing ? 'Flash & reboot anyway' : 'Flash & power on anyway'}
           danger
-          onCancel={() => setConfirmPower(false)}
-          onConfirm={() => { setConfirmPower(false); save() }}
-          extra={suggested ? <button className="btn" onClick={() => { useSuggested(); setConfirmPower(false) }}>Use suggested supply</button> : undefined}
+          onCancel={() => setConfirms([])}
+          onConfirm={confirmNext}
+          extra={suggested ? <button className="btn" onClick={() => { useSuggested(); setConfirms([]) }}>Use suggested supply</button> : undefined}
         >
-          <p>{power[0]?.replace(/\.?$/, '')}, so a real board wired like this browns out or won&apos;t start.{power.length > 1 ? ` (${power.length - 1} more in Checks.)` : ''}</p>
+          <p>{ask.reasons[0].replace(/\.?$/, '')}, so a real board wired like this browns out or won&apos;t start.</p>
+          {ask.reasons.length > 1 && <ul className="small">{ask.reasons.slice(1).map((r) => <li key={r}>{r}</li>)}</ul>}
           {suggested && <p className="small">Suggested supply: <strong>{suggested.label}</strong>{suggested.converters?.length ? `, plus ${suggested.converters.join(', ')}` : ''}.</p>}
         </ConfirmDialog>
       )}

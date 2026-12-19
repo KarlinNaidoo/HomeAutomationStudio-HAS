@@ -22,6 +22,8 @@ export default function App() {
   const [expanded, setExpanded] = useState<string | null>(null)
   const inspectorRef = useRef<HTMLElement>(null)
   const [focusTick, setFocusTick] = useState(0)
+  // A device just built: scroll its panel into view once the world shows it (it can take a tick to arrive).
+  const [revealId, setRevealId] = useState<string | null>(null)
 
   // On narrow screens the inspector sits below the house: bring it into view when something is picked.
   const select = (sel: Selection) => { setSelection(sel); if (sel) setFocusTick((n) => n + 1) }
@@ -30,6 +32,18 @@ export default function App() {
     const t = setTimeout(() => inspectorRef.current?.scrollIntoView({ block: 'start' }), 30)
     return () => clearTimeout(t)
   }, [focusTick])
+
+  const revealReady = !!revealId && !!live.world?.devices.some((d) => d.id === revealId)
+  useEffect(() => {
+    if (!revealReady) return
+    const t = setTimeout(() => {
+      const el = inspectorRef.current
+      el?.scrollTo?.({ top: 0 })
+      el?.scrollIntoView?.({ block: 'start', behavior: 'smooth' })
+      setRevealId(null)
+    }, 50)
+    return () => clearTimeout(t)
+  }, [revealReady])
 
   useEffect(() => {
     api.catalog().then(setCatalog).catch((e) => setToast(String(e)))
@@ -105,7 +119,7 @@ export default function App() {
           device={builder.device}
           roomId={builder.roomId}
           onClose={() => setBuilder(null)}
-          onSaved={(id) => { setBuilder(null); select({ kind: 'device', id }) }}
+          onSaved={(id) => { const isNew = !builder.device; setBuilder(null); select({ kind: 'device', id }); if (isNew) setRevealId(id) }}
         />
       )}
       {expanded && catalog && world.devices.find((x) => x.id === expanded) && (

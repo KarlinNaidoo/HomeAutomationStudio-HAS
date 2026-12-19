@@ -47,8 +47,10 @@ public class ElectricalReviewTests
         Assert.DoesNotContain(Issues(geyser), i => i.Level == "error");
         geyser.Parts[0].Options.Remove("viaContactor");
         var issues = Issues(geyser);
-        // 3 kW = 13 A resistive: over 50 % of the POW's 15 A relay, so it must drive a contactor (in the DB).
-        Assert.Contains(issues, i => i.Level == "error" && i.Message.Contains("contactor") && i.Message.Contains("DB"));
+        // 3 kW = 13 A resistive: within the POW's 15 A (resistive) rating but over 80 % continuous, and a contactor (in the DB) is advised.
+        Assert.DoesNotContain(issues, i => i.Level == "error");
+        Assert.Contains(issues, i => i.Level == "warning" && i.Message.Contains("80%"));
+        Assert.Contains(issues, i => i.Level == "warning" && i.Code == "mains.contactor" && i.Message.Contains("contactor") && i.Message.Contains("DB"));
         Assert.Contains(issues, i => i.Message.Contains("POW Elite") && i.Message.Contains("double-pole isolator"));
         geyser.Parts[0].Options["loadWatts"] = 4000;
         Assert.Contains(Issues(geyser), i => i.Level == "error" && i.Message.Contains("3500 W"));

@@ -182,7 +182,7 @@ select option { background: #121a2b; }
 .room.motion::after { content: ''; position: absolute; top: 10px; right: 10px; width: 8px; height: 8px; border-radius: 50%; background: var(--warn); box-shadow: 0 0 0 0 rgba(245, 180, 69, 0.7); animation: ping 1.2s infinite; }
 @keyframes ping { to { box-shadow: 0 0 0 10px rgba(245, 180, 69, 0); } }
 .room-head { display: flex; flex-wrap: wrap; justify-content: space-between; column-gap: 8px; align-items: baseline; padding-right: 14px; position: relative; }
-.room-name { font-weight: 600; }
+.room-name { font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
 .room-climate { font-size: 12px; color: var(--text-2); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .room-lux { position: absolute; bottom: 6px; right: 10px; }
 .room { padding-bottom: 24px; }
@@ -198,7 +198,10 @@ select option { background: #121a2b; }
 .chip.selected { border-color: var(--accent); background: rgba(110, 168, 255, 0.18); }
 .chip.lit { box-shadow: 0 0 14px -2px var(--led); border-color: var(--led); }
 .chip.more { color: var(--text-2); background: rgba(255, 255, 255, 0.06); border-style: dashed; }
-.chip-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chip { text-align: left; min-width: 0; }
+.chip-icon, .chip .dot, .chip-extra, .hub-tick { flex: none; }
+/* Desktop rooms can be narrow: names wrap onto a second line before they truncate. */
+.chip-name { min-width: 0; overflow: hidden; line-height: 1.25; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; }
 .chip-extra { font-variant-numeric: tabular-nums; color: var(--text-2); }
 .chip-extra.hot { color: #ff9a6b; }
 .hub-tick { color: var(--ok); font-size: 10px; }
@@ -386,7 +389,7 @@ select option { background: #121a2b; }
 .schematic-wrap { overflow: auto; border-radius: 12px; background: #0b1019; border: 1px solid var(--glass-border); position: relative; }
 .schematic-tools { position: sticky; top: 0; left: 0; z-index: 2; display: flex; gap: 4px; align-items: center; padding: 6px; width: max-content; }
 .schematic-tools .btn { background: rgba(11, 16, 25, 0.85); }
-.schematic-canvas { overflow: auto; touch-action: pan-x pan-y; max-height: 70vh; }
+.schematic-canvas { overflow: auto; touch-action: pan-x pan-y; min-height: 50vh; max-height: 70vh; }
 .schematic-wrap.fullscreen { position: fixed; inset: 12px; z-index: 40; display: flex; flex-direction: column; box-shadow: 0 20px 80px rgba(0, 0, 0, 0.6); }
 .schematic-wrap.fullscreen .schematic-canvas { flex: 1; max-height: none; }
 .schematic { display: block; font-family: var(--mono); }
@@ -404,7 +407,7 @@ select option { background: #121a2b; }
 .design-full .build3d-stage { height: calc(100vh - 230px); }
 .build3d-stage canvas { display: block; }
 .build3d-labels { position: absolute; inset: 0; pointer-events: none; }
-.build3d-label { padding: 3px 7px; border-radius: 8px; background: rgba(8, 12, 22, 0.72); border: 1px solid var(--glass-border); font-size: 10.5px; color: var(--text); white-space: nowrap; transform: translateY(-50%); }
+.build3d-label { padding: 3px 7px; border-radius: 8px; background: rgba(8, 12, 22, 0.72); border: 1px solid var(--glass-border); font-size: 10.5px; color: var(--text); white-space: nowrap; will-change: transform; }
 .build3d-label strong { color: var(--accent); margin-right: 5px; font-family: var(--mono); }
 .build3d-label span { color: var(--text-2); }
 .build3d-label.warn strong { color: var(--warn); }
@@ -442,7 +445,7 @@ select option { background: #121a2b; }
 @media (max-width: 640px) {
   .modal-backdrop { padding: 0; }
   .modal { height: 100vh; height: 100dvh; width: 100%; border-radius: 0; }
-  .modal.confirm { height: auto; border-radius: var(--radius); margin: 12px; }
+  .modal.confirm { height: auto; border-radius: var(--radius); margin: 12px; width: calc(100% - 24px); max-height: calc(100dvh - 24px); }
   .modal-head, .modal-foot { padding: 10px 12px; }
   .modal-foot .btn { flex: 1 1 auto; justify-content: center; }
   .builder > section { padding: 12px; }
@@ -475,4 +478,18 @@ details.collapsible[open] > summary { margin-bottom: 10px; }
   .col-left { order: 2; }
   .schematic-canvas { min-height: 60vh; max-height: 80vh; }
   .build3d-stage { height: 60vh; }
+}
+
+/* Round 3: stacked rooms on phones, scrollable tabs. */
+.floorplan.stacked { display: flex; flex-direction: column; gap: 8px; min-height: 0; }
+.floorplan.stacked .room { min-height: 0; }
+.floorplan.stacked .chip { max-width: 100%; }
+.floorplan.stacked .chip-name { display: block; white-space: nowrap; text-overflow: ellipsis; }
+.tabs > .tab { flex: none; }
+@media (max-width: 1100px) {
+  /* Touch screens: show that the tab row scrolls so no tab (e.g. Firmware) hides past the edge. */
+  .tabs { scrollbar-width: thin; scroll-snap-type: x proximity; -webkit-overflow-scrolling: touch; }
+  .tabs > .tab { scroll-snap-align: start; }
+  .tabs::-webkit-scrollbar { height: 3px; }
+  .tabs::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.2); border-radius: 3px; }
 }

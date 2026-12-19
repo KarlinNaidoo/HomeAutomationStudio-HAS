@@ -3,6 +3,8 @@ import { api } from '../lib/api'
 import { PromptDialog } from './PromptDialog'
 import type { DeviceView, WorldView } from '../lib/types'
 import { STAGE_LABEL, deviceIcon, stageTone } from '../lib/format'
+import { stackedRooms } from '../lib/rooms'
+import { useNarrow } from '../lib/useNarrow'
 
 export function HouseMap({ world, selectedDevice, selectedRoom, onSelectDevice, onSelectRoom, run }: {
   world: WorldView
@@ -16,6 +18,8 @@ export function HouseMap({ world, selectedDevice, selectedRoom, onSelectDevice, 
   const rows = Math.max(8, ...world.rooms.map((r) => r.config.y + r.config.h))
   const night = world.daylight <= 0
   const [asking, setAsking] = useState(false)
+  // Phones: a stacked list of full-width room cards instead of floor-plan proportions, which squeeze names and chips.
+  const stacked = useNarrow('(max-width: 640px)')
 
   const addRoom = (name: string) => {
     const used = new Set(world.rooms.flatMap((r) => cells(r.config.x, r.config.y, r.config.w, r.config.h)))
@@ -33,12 +37,13 @@ export function HouseMap({ world, selectedDevice, selectedRoom, onSelectDevice, 
         <span className="muted small">Click a room for its climate, a chip for its device.</span>
         <button className="btn small ghost" onClick={() => setAsking(true)}>＋ Room</button>
       </div>
-      <div className="floorplan" style={{ gridTemplateColumns: `repeat(${cols}, 1fr)`, gridTemplateRows: `repeat(${rows}, minmax(54px, auto))` }}>
-        {world.rooms.map((r) => {
+      <div className={`floorplan ${stacked ? 'stacked' : ''}`}
+        style={stacked ? undefined : { gridTemplateColumns: `repeat(${cols}, 1fr)`, gridTemplateRows: `repeat(${rows}, minmax(54px, auto))` }}>
+        {(stacked ? stackedRooms(world.rooms) : world.rooms).map((r) => {
           const devices = world.devices.filter((d) => d.config.roomId === r.config.id)
           const glow = Math.min(1, r.lux / 500)
           // Rows grow to fit the chips; very full rooms show the first few (selected one always) and a "+N more" chip.
-          const cap = Math.max(3, r.config.w * r.config.h * 2)
+          const cap = stacked ? Math.max(6, devices.length) : Math.max(3, r.config.w * r.config.h * 2)
           let shown = devices.length > cap + 1 ? devices.slice(0, cap) : devices
           const sel = devices.find((d) => d.id === selectedDevice)
           if (sel && !shown.includes(sel)) shown = [...shown.slice(0, cap - 1), sel]
@@ -47,11 +52,11 @@ export function HouseMap({ world, selectedDevice, selectedRoom, onSelectDevice, 
             <div
               key={r.config.id}
               className={`room ${r.config.outdoor ? 'outdoor' : ''} ${selectedRoom === r.config.id ? 'selected' : ''} ${r.motion ? 'motion' : ''}`}
-              style={{ gridColumn: `${r.config.x + 1} / span ${r.config.w}`, gridRow: `${r.config.y + 1} / span ${r.config.h}`, ['--glow' as string]: glow }}
+              style={stacked ? { ['--glow' as string]: glow } : { gridColumn: `${r.config.x + 1} / span ${r.config.w}`, gridRow: `${r.config.y + 1} / span ${r.config.h}`, ['--glow' as string]: glow }}
               onClick={() => onSelectRoom(r.config.id)}
             >
               <div className="room-head">
-                <span className="room-name">{r.config.name}</span>
+                <span className="room-name" title={r.config.name}>{r.config.name}</span>
                 <span className="room-climate">{r.temperature.toFixed(1)}° · {Math.round(r.humidity)}%</span>
               </div>
               <div className="room-people" aria-label={`${r.occupants.length} people`}>

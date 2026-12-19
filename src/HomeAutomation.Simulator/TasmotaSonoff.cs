@@ -46,6 +46,24 @@ public sealed class TasmotaSonoff : SimulatedDevice
 
     public int RelayCount => _power.Length;
 
+    /// <summary>The device's local clock (Tasmota reports local time). The sandbox sets its simulated clock; default: this PC's clock.</summary>
+    public Func<DateTimeOffset>? TimeSource { get; set; }
+    private DateTimeOffset LocalNow => TimeSource?.Invoke() ?? DateTimeOffset.Now;
+    private readonly DateTimeOffset _bootedAt = DateTimeOffset.UtcNow;
+
+    /// <summary>Tasmota's uptime format, e.g. 1T02:03:04, counted from when this firmware instance booted.</summary>
+    public string Uptime
+    {
+        get
+        {
+            var up = DateTimeOffset.UtcNow - _bootedAt;
+            if (up < TimeSpan.Zero) up = TimeSpan.Zero;
+            return $"{(int)up.TotalDays}T{up.Hours:00}:{up.Minutes:00}:{up.Seconds:00}";
+        }
+    }
+
+    private string TimeText => LocalNow.ToString("yyyy-MM-dd'T'HH:mm:ss", CultureInfo.InvariantCulture);
+
     /// <summary>Wi-Fi signal in dBm reported in telemetry.</summary>
     public int WifiSignal { get; set; } = -60;
     public SonoffModel Model => _model;
@@ -122,7 +140,7 @@ public sealed class TasmotaSonoff : SimulatedDevice
 
     private JsonObject StateJson()
     {
-        var j = new JsonObject { ["Time"] = DateTime.UtcNow.ToString("s", CultureInfo.InvariantCulture), ["Uptime"] = "0T00:01:00" };
+        var j = new JsonObject { ["Time"] = TimeText, ["Uptime"] = Uptime, ["UptimeSec"] = (long)Math.Max(0, (DateTimeOffset.UtcNow - _bootedAt).TotalSeconds) };
         for (var i = 1; i <= _power.Length; i++) j[PowerKey(i)] = _power[i - 1] ? "ON" : "OFF";
         if (IsLight)
         {
@@ -135,7 +153,7 @@ public sealed class TasmotaSonoff : SimulatedDevice
 
     private JsonObject SensorJson() => new()
     {
-        ["Time"] = DateTime.UtcNow.ToString("s", CultureInfo.InvariantCulture),
+        ["Time"] = TimeText,
         ["ENERGY"] = new JsonObject
         {
             ["TotalStartTime"] = "2026-01-01T00:00:00",
@@ -221,6 +239,7 @@ public sealed class TasmotaSonoff : SimulatedDevice
     /// <summary>Publishes the energy reading now, e.g. when the measured load changes.</summary>
     public Task ReportEnergyAsync() => HasEnergy ? UpdateEnergyAsync() : Task.CompletedTask;
 
+    // Serial lines use the PC's clock like every other device's serial log in the sandbox; telemetry Time uses TimeSource.
     private static string Clock() => DateTime.Now.ToString("HH:mm:ss.fff", CultureInfo.InvariantCulture);
 
     /// <summary>Periodic telemetry, as Tasmota sends every TelePeriod seconds.</summary>

@@ -1,7 +1,7 @@
 import { Suspense, lazy, useState } from 'react'
 import type { BoardSpec, Catalog, CircuitPlan, DeviceConfig, DeviceView, StripPlan } from '../lib/types'
 import { railColor, stripProfile, stripState } from '../lib/circuit'
-import { fmtAmps as fmtA } from '../lib/format'
+import { fmtAmps as fmtA, withMm2 } from '../lib/format'
 import { Schematic } from './Schematic'
 
 const Build3D = lazy(() => import('./Build3D'))
@@ -83,7 +83,7 @@ function StripCard({ s, device, liveEnd }: { s: StripPlan; device?: DeviceView; 
         <div><dt>Full white</dt><dd>{fmtA(s.peakA)} ({Math.round(s.peakA * s.volts)} W)</dd></div>
         <div><dt>Fed from one end</dt><dd className={s.dropUnfedV > s.volts - s.minVolts ? 'bad-text' : ''}>far end at {(s.volts - s.dropUnfedV).toFixed(2)} V</dd></div>
         <div><dt>Power feeds</dt><dd>{s.feeds}{s.feeds !== s.recommendedFeeds ? ` (recommended ${s.recommendedFeeds})` : ''} at {s.feedAtM.map((m) => `${m} m`).join(', ')}</dd></div>
-        <div><dt>Feed wire</dt><dd>{s.feedWire}, {s.fuse} fuse each</dd></div>
+        <div><dt>Feed wire</dt><dd>{withMm2(s.feedWire)}, {s.fuse} fuse each</dd></div>
         <div><dt>Worst end</dt><dd className={s.endVolts < s.minVolts ? 'bad-text' : 'ok-text'}>{s.endVolts} V (min {s.minVolts} V)</dd></div>
         {s.brightnessCapPct != null && <div><dt>Supply limit</dt><dd className="warn-text">{s.psus > 1 ? `split over ${s.psus} PSUs (common GND, separate V+) or cap brightness at ${s.brightnessCapPct}%` : `use a bigger PSU or cap brightness at ${s.brightnessCapPct}%`}</dd></div>}
         <div><dt>Data line</dt><dd>{s.data} {s.dataFix}</dd></div>
@@ -149,7 +149,7 @@ export function VoltageChart({ s, level, liveEnd }: { s: StripPlan; level: numbe
 
 function Bom({ plan }: { plan: CircuitPlan }) {
   const rows = plan.bom.filter((b) => b.qty > 0)
-  const csv = ['Ref,Qty,Part,Spec,Why', ...rows.map((b) => [b.ref, b.qty, b.name, b.spec, b.why].map((c) => `"${String(c).replace(/"/g, '""')}"`).join(','))].join('\n')
+  const csv = ['Ref,Qty,Part,Spec,Why', ...rows.map((b) => [b.ref, b.qty, withMm2(b.name), withMm2(b.spec), withMm2(b.why)].map((c) => `"${String(c).replace(/"/g, '""')}"`).join(','))].join('\n')
   return (
     <div className="bom">
       <table className="readings">
@@ -159,8 +159,8 @@ function Bom({ plan }: { plan: CircuitPlan }) {
             <tr key={i} className={b.added ? 'added' : ''}>
               <td className="mono small">{b.ref}</td>
               <td className="mono">{b.qty}</td>
-              <td><strong>{b.name}</strong><span className="muted small block">{b.spec}</span></td>
-              <td className="small">{b.category === 'option' ? <span className="tag">alternative</span> : b.added && <span className="tag">added by planner</span>} {b.why}</td>
+              <td><strong>{withMm2(b.name)}</strong><span className="muted small block">{withMm2(b.spec)}</span></td>
+              <td className="small">{b.category === 'option' ? <span className="tag">alternative</span> : b.added && <span className="tag">added by planner</span>} {withMm2(b.why)}</td>
             </tr>
           ))}
         </tbody>

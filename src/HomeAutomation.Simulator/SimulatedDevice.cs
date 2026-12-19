@@ -163,13 +163,44 @@ public abstract class SimulatedDevice : IAsyncDisposable
         }
     }
 
-    /// <summary>Publishes empty retained payloads to remove stale retained topics (e.g. discovery from an older naming scheme).</summary>
+    /// <summary>
+    /// Publishes empty retained payloads to remove stale retained topics (e.g. discovery from an older naming scheme).
+    /// Throws when the session isn't (or stops being) connected, so a caller can fall back to a temporary client instead
+    /// of believing topics were cleared.
+    /// </summary>
     public async Task ClearRetainedAsync(IEnumerable<string> topics, CancellationToken ct = default)
     {
-        foreach (var t in topics.ToList())
+        var list = topics.ToList();
+        foreach (var t in list)
         {
             ct.ThrowIfCancellationRequested();
-            await PublishAsync(t, "", retain: true, ct).ConfigureAwait(false);
+            await PublishRequiredAsync(t, "", ct).ConfigureAwait(false);
+        }
+        // The availability topic is gone: a later dispose must not bring it back through the last-will.
+        if (list.Contains(LastWill.Topic)) _willCleared = true;
+    }
+
+    private volatile bool _willCleared;
+
+    /// <summary>Like <see cref="PublishAsync"/> (retained) but throws instead of silently skipping when not connected.</summary>
+    private async Task PublishRequiredAsync(string topic, string payload, CancellationToken ct)
+    {
+        await _publishLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var client = _client;
+            if (client is not { IsConnected: true }) throw new InvalidOperationException("Not connected to the broker.");
+            Traffic?.Invoke(new MqttTraffic(true, topic, payload, true));
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(5));
+            await client.PublishAsync(new MqttApplicationMessageBuilder()
+                .WithTopic(topic).WithPayload(payload).WithRetainFlag(true)
+                .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce).Build(), timeout.Token).ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException ex) { throw new InvalidOperationException("The broker session closed while clearing.", ex); }
+        finally
+        {
+            _publishLock.Release();
         }
     }
 
@@ -264,7 +295,9 @@ public abstract class SimulatedDevice : IAsyncDisposable
                 if (client.IsConnected)
                 {
                     using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-                    try { await client.DisconnectAsync(new MqttClientDisconnectOptionsBuilder().WithReason(MqttClientDisconnectOptionsReason.DisconnectWithWillMessage).Build(), timeout.Token).ConfigureAwait(false); }
+                    // After its retained availability was cleared (deletion), leave without the will so it isn't re-created.
+                    var reason = _willCleared ? MqttClientDisconnectOptionsReason.NormalDisconnection : MqttClientDisconnectOptionsReason.DisconnectWithWillMessage;
+                    try { await client.DisconnectAsync(new MqttClientDisconnectOptionsBuilder().WithReason(reason).Build(), timeout.Token).ConfigureAwait(false); }
                     catch { /* best effort */ }
                 }
                 Retire(client);

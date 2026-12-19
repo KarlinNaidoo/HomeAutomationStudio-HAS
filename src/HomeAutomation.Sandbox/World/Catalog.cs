@@ -41,6 +41,9 @@ public sealed record BoardSpec
     /// <summary>Products: relay contact rating (A at 230 V AC, resistive) and the maker's stated maximum load (W).</summary>
     public double RelayRatingA { get; init; }
     public double MaxLoadWatts { get; init; }
+    /// <summary>Multi-relay products: rating for all relays together (0 = the same as one relay).</summary>
+    public double TotalRatingA { get; init; }
+    public double TotalMaxWatts { get; init; }
     public string DefaultSda { get; init; } = "GPIO21";
     public string DefaultScl { get; init; } = "GPIO22";
     public bool HasBle { get; init; } = true;
@@ -152,7 +155,8 @@ public static class Catalog
             if (g is >= 33 and <= 37) { f = PinFlags.Flash; note = "used by octal PSRAM on N16R8 modules"; }
             if (g is >= 1 and <= 10) f |= PinFlags.Adc1;
             if (g is >= 11 and <= 20) f |= PinFlags.Adc2;
-            if (g is 0 or 3 or 45 or 46) { f |= PinFlags.Strapping; note = "strapping pin"; }
+            if (g is 3 or 45 or 46) { f |= PinFlags.Strapping; note = "strapping pin"; }
+            if (g == 0) { f |= PinFlags.Strapping; note = "strapping pin, must be high at boot (BOOT button)"; }
             if (g is 19 or 20) { f |= PinFlags.Usb; note = "native USB D-/D+"; }
             if (g is 43 or 44) { f |= PinFlags.Uart0; note = "UART0 TX/RX"; }
             if (g == 48) { f |= PinFlags.OnboardLed; note = "on-board WS2812 RGB LED on DevKitC-1 v1.0 (v1.1 moved it to GPIO38)"; }
@@ -171,7 +175,9 @@ public static class Catalog
             PinFlags f = Io;
             string? note = null;
             if (g <= 6) f |= PinFlags.Adc1;
-            if (g is 8 or 9 or 15) { f |= PinFlags.Strapping; note = "strapping pin"; }
+            // Strapping pins (ESP32-C6 datasheet): GPIO4 MTMS, GPIO5 MTDI, GPIO8, GPIO9 (BOOT, must be high), GPIO15.
+            if (g is 4 or 5 or 8 or 15) { f |= PinFlags.Strapping; note = "strapping pin"; }
+            if (g == 9) { f |= PinFlags.Strapping; note = "strapping pin, must be high at boot (BOOT button)"; }
             if (g == 8) { f |= PinFlags.OnboardLed; note = "strapping pin, on-board WS2812 RGB LED"; }
             if (g is 12 or 13) { f |= PinFlags.Usb; note = "USB-Serial-JTAG D-/D+"; }
             if (g is 16 or 17) { f |= PinFlags.Uart0; note = "UART0 TX/RX"; }
@@ -263,7 +269,8 @@ public static class Catalog
         },
         Product("sonoff-basic", "Sonoff Basic R2", "ESP8285", "10 A (2200 W) relay in a box, mains powered (power supply inside).", 10, 2200),
         Product("sonoff-pow", "Sonoff POW R2", "ESP8266", "15 A (3500 W) relay with a CSE7766 power meter. A 3-4 kW geyser needs the 20 A POW Elite or a contactor.", 15, 3500),
-        Product("sonoff-dual", "Sonoff Dual R2", "ESP8285", "Two independent relays (garden lights and pump), 10 A (2200 W) in total.", 10, 2200),
+        // Sonoff Dual R2: 10 A (2200 W) per gang, 15 A (3500 W) for both together.
+        Product("sonoff-dual", "Sonoff Dual R2", "ESP8285", "Two independent relays (garden lights and pump), 10 A (2200 W) per gang, 15 A (3500 W) in total.", 10, 2200) with { TotalRatingA = 15, TotalMaxWatts = 3500 },
         Product("sonoff-b05", "Sonoff B05 RGB bulb", "ESP8285", "E27 RGB + white LED bulb running Tasmota.", 0, 0),
     ];
 

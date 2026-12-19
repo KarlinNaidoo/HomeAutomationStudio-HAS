@@ -4,8 +4,8 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { CSS2DObject, CSS2DRenderer } from 'three/examples/jsm/renderers/CSS2DRenderer.js'
 import type { BoardSpec, CircuitPlan, DeviceConfig, DeviceView, PartSpec } from '../lib/types'
 import { ledTint, stripProfile, stripState } from '../lib/circuit'
-import { fmtAmps } from '../lib/format'
-import { placeLabel, type LabelSpot } from '../lib/labels3d'
+import { fmtAmps, withMm2 } from '../lib/format'
+import { layoutLabels, placeLabel, type LabelSpot, type ScreenBox } from '../lib/labels3d'
 
 interface Props {
   config: Pick<DeviceConfig, 'board' | 'parts' | 'supplyKind' | 'supplyVolts' | 'supplyMa' | 'name'>
@@ -102,12 +102,15 @@ export default function Build3D({ config, plan, board, parts, device }: Props) {
     const labelObjs: CSS2DObject[] = []
     const placed: LabelSpot[] = []
     const label = (text: string, sub: string, at: THREE.Vector3, tone = '') => {
+      // The CSS2D renderer owns the outer element's transform; the screen-space layout nudges the inner one.
+      const outer = document.createElement('div')
       const div = document.createElement('div')
       div.className = `build3d-label ${tone}`
       div.innerHTML = `<strong></strong><span></span>`
       div.querySelector('strong')!.textContent = text
       div.querySelector('span')!.textContent = sub
-      const o = new CSS2DObject(div)
+      outer.appendChild(div)
+      const o = new CSS2DObject(outer)
       // Labels on the far left (supply, converters) grow rightwards so they never clip at the stage edge,
       // and the supply's sits higher than the converter's so the two don't pile up.
       if (at.x < -3) o.center.set(0.1, 0.5)
@@ -286,7 +289,7 @@ export default function Build3D({ config, plan, board, parts, device }: Props) {
           const fuse = box(0.28, 0.12, 0.12, mat(0xff4b3a, { transparent: true, opacity: 0.85 }), fx - 0.6, 0.35, fz)
           fuse.rotation.y = 0.4
           cyl(0.09, 0.22, mat(0x1b1f6a), fx + 0.35, 0.12, z + 0.32)
-          if (i > 0 || plan1.feeds > 1) label(`Feed ${i + 1}`, `${plan1.fuse} fuse · ${plan1.feedWire}`, new THREE.Vector3(fx, 0.75, fz), 'small')
+          if (i > 0 || plan1.feeds > 1) label(`Feed ${i + 1}`, `${plan1.fuse} fuse · ${withMm2(plan1.feedWire)}`, new THREE.Vector3(fx, 0.75, fz), 'small')
         })
         continue
       }
@@ -341,6 +344,31 @@ export default function Build3D({ config, plan, board, parts, device }: Props) {
       camera.position.copy(c).add(new THREE.Vector3(0.06, 0.8, 0.62).normalize().multiplyScalar(dist))
     }
 
+    /** Screen-space pass: project each label, then nudge overlapping ones apart and keep all inside the stage. */
+    const proj = new THREE.Vector3()
+    let layoutKey = ''
+    const layout = () => {
+      const w = width(), h = height()
+      const key = `${w}x${h}|${labelsRef.current}|${camera.matrixWorld.elements.map((v) => v.toFixed(3)).join(',')}`
+      if (key === layoutKey) return
+      const shown = labelObjs.filter((l) => l.visible && l.element.style.display !== 'none')
+      const boxes: ScreenBox[] = []
+      const els: HTMLElement[] = []
+      for (const l of shown) {
+        const lw = l.element.offsetWidth, lh = l.element.offsetHeight
+        if (!lw || !lh) return // not laid out yet: try again next frame
+        l.getWorldPosition(proj).project(camera)
+        const sx = (proj.x * 0.5 + 0.5) * w
+        const sy = (-proj.y * 0.5 + 0.5) * h
+        boxes.push({ x: sx - l.center.x * lw, y: sy - l.center.y * lh, w: lw, h: lh })
+        els.push(l.element.firstElementChild as HTMLElement)
+      }
+      layoutKey = key
+      layoutLabels(boxes, { width: w, height: h }, { margin: 6, gap: 3 }).forEach((p, i) => {
+        els[i].style.transform = `translate(${(p.x - boxes[i].x).toFixed(1)}px, ${(p.y - boxes[i].y).toFixed(1)}px)`
+      })
+    }
+
     // ---- render loop
     let frame = 0
     const color = new THREE.Color()
@@ -364,6 +392,7 @@ export default function Build3D({ config, plan, board, parts, device }: Props) {
       for (const l of labelObjs) l.visible = labelsRef.current
       renderer.render(scene, camera)
       labelRenderer.render(scene, camera)
+      if (labelsRef.current) layout()
     }
     tick()
 

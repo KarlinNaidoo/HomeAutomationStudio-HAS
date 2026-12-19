@@ -83,7 +83,7 @@ api.MapPost("/design/check", (DeviceConfig d, SandboxWorld w) =>
         suggestedSupply = power.SuggestedSupply,
         circuit = plan,
         entities = DeviceDesign.Entities(d).Select(e => new { e.ObjectId, e.Key, e.Name, kind = e.Entity.Kind.ToString(), e.Entity.Unit, e.Entity.DeviceClass }),
-        config = DeviceDesign.FirmwareConfig(d, w.Config.Network),
+        config = DeviceDesign.FirmwareConfig(d, w.Config.Network, w.Config.Rooms.FirstOrDefault(r => r.Id == d.RoomId)?.Name),
     }, json);
 });
 
@@ -96,7 +96,7 @@ api.MapGet("/devices/{id}/circuit", async (string id, SandboxWorld w, Cancellati
 api.MapGet("/devices/{id}/serial", (string id, SandboxWorld w) => w.Device(id) is { } d ? Results.Json(d.SerialTail(1500), json) : Results.NotFound());
 
 api.MapGet("/devices/{id}/firmware", async (string id, SandboxWorld w, CancellationToken ct)
-    => w.Device(id) is { } d ? Results.Text(await w.ReadAsync(() => DeviceDesign.FirmwareConfig(d.Config, w.Config.Network), ct), "text/yaml") : Results.NotFound());
+    => w.Device(id) is { } d ? Results.Text(await w.ReadAsync(() => DeviceDesign.FirmwareConfig(d.Config, w.Config.Network, w.Config.Rooms.FirstOrDefault(r => r.Id == d.Config.RoomId)?.Name), ct), "text/yaml") : Results.NotFound());
 
 api.MapPost("/devices", async (DeviceDraft draft, SandboxWorld w) =>
 {

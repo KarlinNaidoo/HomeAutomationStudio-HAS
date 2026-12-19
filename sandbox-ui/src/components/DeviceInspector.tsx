@@ -4,7 +4,7 @@ import { passwordIsSet, readablePassword, type Catalog, type CircuitPlan, type D
 import { CircuitPanel, DESIGN_TABS, type DesignTab } from './CircuitPanel'
 import { SupplyPicker } from './SupplyPicker'
 import { ConfirmDialog } from './ConfirmDialog'
-import { STAGE_LABEL, ago, fmtAmps, fmtValue, signalBars, stageTone } from '../lib/format'
+import { STAGE_LABEL, ago, fmtAmps, fmtValue, readingName, signalBars, stageTone, withMm2 } from '../lib/format'
 import { Pipeline } from './Pipeline'
 import { SerialMonitor } from './SerialMonitor'
 import { LineChart, pushHistory } from './LineChart'
@@ -95,13 +95,14 @@ export function DeviceInspector({ device: d, world, catalog, serial, version, ru
 
       <div className="tabs" role="tablist">
         {(['live', 'serial', 'wiring', 'design', 'firmware'] as Tab[]).filter((t) => t !== 'design' || !d.config.board.startsWith('sonoff')).map((t) => (
-          <button key={t} role="tab" aria-selected={tab === t} className={`tab ${tab === t ? 'on' : ''}`} onClick={() => setTab(t)}>
+          <button key={t} role="tab" aria-selected={tab === t} className={`tab ${tab === t ? 'on' : ''}`}
+            onClick={(e) => { setTab(t); e.currentTarget.scrollIntoView?.({ block: 'nearest', inline: 'nearest' }) }}>
             {t === 'live' ? 'Live data' : t === 'serial' ? 'Serial' : t === 'wiring' ? 'Wiring & power' : t === 'design' ? 'Schematic & 3D' : 'Firmware'}
           </button>
         ))}
       </div>
 
-      {tab === 'live' && <LiveData d={d} />}
+      {tab === 'live' && <LiveData d={d} catalog={catalog} />}
       {tab === 'serial' && <SerialMonitor deviceId={d.id} live={serial} version={version} />}
       {tab === 'wiring' && <Wiring d={d} world={world} catalog={catalog} run={run} />}
       {tab === 'design' && catalog && <Design d={d} catalog={catalog} onExpand={onExpand} />}
@@ -143,7 +144,8 @@ function Provision({ device: d, world, run }: { device: DeviceView; world: World
   )
 }
 
-function LiveData({ d }: { d: DeviceView }) {
+function LiveData({ d, catalog }: { d: DeviceView; catalog: Catalog | null }) {
+  const nameOf = (k: string) => readingName(k, d.config.parts, catalog?.parts)
   const hist = useRef(new Map<string, number[]>())
   const last = useRef<Record<string, unknown>>({})
   const [chartKey, setChartKey] = useState<string | null>(null)
@@ -170,7 +172,7 @@ function LiveData({ d }: { d: DeviceView }) {
   return (
     <div className="live">
       {key && hist.current.get(key) && (
-        <LineChart values={hist.current.get(key)!} unit="" label={key.replace(/_/g, ' ')} stepMinutes={5 / 60} sim={false} decimals={2} />
+        <LineChart values={hist.current.get(key)!} unit={nameOf(key).unit ?? ''} label={nameOf(key).name} stepMinutes={5 / 60} sim={false} decimals={2} />
       )}
       {stale && (
         <p className="hint warn small" role="status">
@@ -185,7 +187,7 @@ function LiveData({ d }: { d: DeviceView }) {
             const match = hv !== undefined && fmtValue(hv) === fmtValue(v)
             return (
               <tr key={k} className={typeof v === 'number' ? `clickable ${key === k ? 'sel' : ''}` : ''} onClick={() => typeof v === 'number' && setChartKey(k)}>
-                <td className="mono small">{k}</td>
+                <td className="small" title={k}>{nameOf(k).name}</td>
                 <td className={`mono ${stale ? 'muted' : ''}`} title={stale ? 'Stale: the device is not online' : undefined}>{stale && d.stage === 'Off' ? '—' : fmtValue(v)}</td>
                 <td className={`mono ${hv === undefined ? 'muted' : match ? 'ok-text' : ''}`}>{hv === undefined ? '—' : fmtValue(hv)}</td>
               </tr>
@@ -279,7 +281,7 @@ export function Issues({ issues }: { issues: { level: string; message: string }[
   return (
     <ul className="issues">
       {issues.map((i, n) => (
-        <li key={n} className={i.level}><span className="issue-tag">{i.level}</span>{i.message}</li>
+        <li key={n} className={i.level}><span className="issue-tag">{i.level}</span>{withMm2(i.message)}</li>
       ))}
     </ul>
   )

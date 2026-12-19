@@ -32,7 +32,16 @@ export interface DeviceConfig {
   wifiMatchesRouter?: boolean | null
 }
 
-export interface DesignIssue { level: 'error' | 'warning' | 'info'; message: string; partId?: string | null }
+export type IssueCategory = 'power' | 'safety' | 'wiring' | 'info'
+export interface DesignIssue {
+  level: 'error' | 'warning' | 'info'
+  message: string
+  partId?: string | null
+  /** Stable id such as "supply.too-small" or "mains.meter-danger" (newer sandboxes). */
+  code?: string | null
+  /** What the issue is about (newer sandboxes); older payloads leave it out. */
+  category?: IssueCategory | null
+}
 export interface PowerBudget { idleMa: number; peakMa: number; supplyMa: number; summary: string }
 
 export interface HubView {

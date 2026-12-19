@@ -27,3 +27,8 @@ export function roomOptionLabel(room: { id: string; name: string }, hubRooms = H
   if (!hub || norm(hub.name) === norm(room.name)) return room.name
   return `${hub.name} (sandbox: ${room.name})`
 }
+
+/** Rooms in reading order of the floor plan (top row first, then left to right), for the stacked mobile list. */
+export function stackedRooms<T extends { config: { x: number; y: number } }>(rooms: T[]): T[] {
+  return [...rooms].sort((a, b) => a.config.y - b.config.y || a.config.x - b.config.x)
+}
