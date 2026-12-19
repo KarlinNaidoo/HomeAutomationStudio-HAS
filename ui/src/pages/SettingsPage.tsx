@@ -79,6 +79,11 @@ export function SettingsPage({ home }: { home: HomeState }) {
   const roomChange = (p: Promise<unknown>) =>
     p.then(() => setRoomError(undefined)).catch((err: Error) => setRoomError(err.message))
 
+  // Emptying both location fields clears the location: sunrise/sunset automations then stop running.
+  const hadLocation = home.config.settings.latitude != null && home.config.settings.longitude != null
+  const clearingLocation = hadLocation && !latText.trim() && !lonText.trim()
+  const sunRules = (home.automations ?? []).filter((r) => r.trigger.sun)
+
   const deviceCount = (roomId: string) => Object.values(home.config.devices).filter((d) => d.roomId === roomId).length
 
   return (
@@ -106,6 +111,12 @@ export function SettingsPage({ home }: { home: HomeState }) {
             <label htmlFor="settings-lon">Longitude</label>
             <input id="settings-lon" inputMode="decimal" placeholder="28,0" value={lonText} onChange={(e) => setLonText(e.target.value)} />
           </fieldset>
+          {clearingLocation && sunRules.length > 0 && (
+            <p className="banner warn" role="status">
+              {sunRules.length === 1 ? `“${sunRules[0].name || sunRules[0].id}” uses` : `${sunRules.length} automations use`} sunrise or sunset. Without a location{' '}
+              {sunRules.length === 1 ? 'it stops' : 'they stop'} running until you add one again.
+            </p>
+          )}
           {error && (
             <p className="banner warn" role="alert">
               {error}

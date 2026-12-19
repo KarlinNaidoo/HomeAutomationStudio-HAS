@@ -84,6 +84,15 @@ async def test_energy_survives_counter_reset(client):
     assert sum(d["kwh"] for d in days) == 3.5
 
 
+async def test_slightly_lower_total_after_power_loss_is_not_a_reset(client):
+    now = datetime.now(timezone.utc)
+    # 100 -> 101 (+1), Tasmota restores 100.8 after a power cut (0, not +100.8), 100.8 -> 101.3 (+0.5)
+    for i, total in enumerate([100.0, 101.0, 100.8, 101.3]):
+        feed(client, {"type": "state_changed", "deviceId": "tasmota:geyser", "changes": {"energy_total:measurement": total},
+                      "timestamp": (now - timedelta(minutes=40 - i * 10)).isoformat()})
+    assert (await client.get("/energy/tasmota:geyser")).json()["kwh"] == 1.5
+
+
 async def test_energy_hours_is_bounded(client):
     assert (await client.get("/energy/x", params={"hours": 24 * 367})).status_code == 422
 

@@ -150,5 +150,8 @@ def test_energy_step_rules():
     from has_analytics.store import energy_step
 
     assert energy_step(10, 12, 1) == 2
-    assert energy_step(10, 3, 1) == 3  # reset: counted 3 since
+    assert energy_step(10, 3, 1) == 3  # reset (below half): counted 3 since
+    assert energy_step(100, 99.8, 1) == 0  # restored a slightly older total after power loss: not a reset
+    assert energy_step(100, 50, 1) == 0  # exactly half: not a reset
+    assert energy_step(100, 49, 10) == 49
     assert energy_step(10, 100, 1) == 0  # 90 kWh in an hour: implausible

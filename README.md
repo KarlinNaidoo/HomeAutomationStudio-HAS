@@ -86,7 +86,7 @@ above on every push (`.github/workflows/ci.yml`).
 | GET | `/api/devices` | all devices with capabilities, state and availability |
 | GET | `/api/devices/{id}` | one device |
 | POST | `/api/devices/{id}/commands` | `{"capability":"led_strip:color_rgb","value":"#ff6600"}` |
-| GET/PUT/DELETE | `/api/automations[/{id}]` | automation rules (stored in `data/automations.json`); GET adds `lastRunAt` and `missingDevices` |
+| GET/PUT/DELETE | `/api/automations[/{id}]` | automation rules (stored in `data/automations.json`; delayed actions on their way in `data/pending.json`, replayed after a restart); GET adds `lastRunAt`, `missingDevices` and `needsLocation` |
 | GET | `/api/devices/{id}/usages` | automations that refer to the device: `[{"id","name"}]` |
 | DELETE | `/api/devices/{id}` | forget a device; if it is still around it re-appears as new on its next message |
 | GET | `/api/home` | rooms, device names/rooms/favourites, settings (stored in `data/home.json`) |

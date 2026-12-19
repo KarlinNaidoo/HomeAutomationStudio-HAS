@@ -53,7 +53,7 @@ curl -X PUT localhost:8080/api/automations/hall-motion -H 'Content-Type: applica
 ```
 
 Triggers fire once when they start matching (not repeatedly). `above`/`below` work for numbers,
-`conditions` must all hold, actions can have `delayMs` (up to 24 h), rules can have a `cooldownMs`.
+`conditions` must all hold, actions can have `delayMs` (up to 24 h), rules can have a `cooldownMs`. Delayed actions survive a restart; when a rule is edited or deleted, its pending "off" actions run at once and the others are dropped.
 Action values are checked like commands (a brightness of `"banana"` or `500` is refused).
 
 **Schedules.** A trigger can be a time of day instead of a device, in the home's time zone (Settings):

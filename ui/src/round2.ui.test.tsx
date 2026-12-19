@@ -24,6 +24,7 @@ vi.mock('./lib/api', () => ({
     deviceUsages: (...args: unknown[]) => deviceUsages(...args),
     saveSettings: (...args: unknown[]) => saveSettings(...args),
     deleteDevice: () => Promise.resolve(),
+    deleteAutomation: () => Promise.resolve(),
     updateDevice: () => Promise.resolve({}),
     energy: () => Promise.reject(new Error('offline')),
     history: () => Promise.resolve({ points: [] }),
@@ -86,7 +87,7 @@ describe('schedule automations', () => {
     )
   })
 
-  it('offers the geyser timer and shows last run and missing devices on cards', () => {
+  it('offers the geyser timer and shows last run and missing devices on cards', async () => {
     window.location.hash = '#/automations'
     const rules: AutomationRule[] = [
       {
@@ -122,11 +123,15 @@ describe('schedule automations', () => {
     expect(within(morning).getByText('Every weekday at 04:00, turn on Geyser')).toBeInTheDocument()
     expect(within(morning).getByText(/Last ran \d\d:\d\d/)).toBeInTheDocument()
 
+    saveAutomation.mockClear()
     fireEvent.click(screen.getByRole('button', { name: /Geyser timer/ }))
-    const editor = screen.getByRole('dialog', { name: 'New automation' })
-    expect(within(editor).getByLabelText('Name')).toHaveValue('Geyser timer')
-    expect(within(editor).getByLabelText('Action 2 delay')).toHaveValue(2)
-    expect(within(editor).getByLabelText('Action 2 delay unit')).toHaveValue('h')
+    // Two schedule rules, saved straight away: on at 04:00, off at 06:00 on weekdays.
+    await vi.waitFor(() => expect(saveAutomation).toHaveBeenCalledTimes(2))
+    expect(saveAutomation).toHaveBeenNthCalledWith(1, expect.objectContaining({ name: 'Geyser timer: on', trigger: expect.objectContaining({ time: '04:00', days: [1, 2, 3, 4, 5] }) }))
+    expect(saveAutomation).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ name: 'Geyser timer: off', trigger: expect.objectContaining({ time: '06:00' }), actions: [expect.objectContaining({ value: false })] }),
+    )
   })
 })
 

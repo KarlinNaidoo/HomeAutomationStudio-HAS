@@ -24,6 +24,13 @@ def test_availability_becomes_online_series():
     assert [(r.capability, r.value_num) for r in rows] == [("_online", 0.0)]
 
 
+def test_stale_toggles_are_not_availability_history():
+    base = {"type": "availability_changed", "deviceId": "d", "online": True, "timestamp": "2026-12-18T10:00:00Z"}
+    assert rows_from_event(json.dumps({**base, "stale": True, "onlineChanged": False})) == []
+    assert rows_from_event(json.dumps({**base, "stale": False, "onlineChanged": False})) == []
+    assert len(rows_from_event(json.dumps({**base, "onlineChanged": True}))) == 1
+
+
 def test_ignores_other_and_malformed_events():
     assert rows_from_event(b"not json") == []
     assert rows_from_event(b"[1,2]") == []

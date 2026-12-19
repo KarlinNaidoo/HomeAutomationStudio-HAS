@@ -276,6 +276,48 @@ public sealed class GatewayApiTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Round3_api_fixes()
+    {
+        // Health names the time zone and whether the hub knows it.
+        var health = await _http.GetFromJsonAsync<JsonElement>("/api/health");
+        Assert.Equal("Africa/Johannesburg", health.GetProperty("timeZone").GetProperty("id").GetString());
+        Assert.True(health.GetProperty("timeZone").GetProperty("valid").GetBoolean());
+
+        // Latitude and longitude come together.
+        Assert.Equal(HttpStatusCode.BadRequest, (await _http.PutAsJsonAsync("/api/home/settings", new { latitude = -26.2 })).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await _http.PutAsJsonAsync("/api/home/settings", new { longitude = 28.05 })).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await _http.PutAsJsonAsync("/api/home/settings", new { latitude = -26.2, longitude = 28.05 })).StatusCode);
+
+        // "7:00" is stored as "07:00".
+        object Rule(object trigger, object? value = null) => new
+        {
+            id = "r3", name = "Round 3", trigger,
+            actions = new[] { new { deviceId = "tasmota:DC4F22D4E5F6", capabilityId = "relay:on_off", value = value ?? true } },
+        };
+        var saved = await (await _http.PutAsJsonAsync("/api/automations/r3", Rule(new { time = "7:00" }))).Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal("07:00", saved.GetProperty("trigger").GetProperty("time").GetString());
+        Assert.False(saved.GetProperty("needsLocation").GetBoolean());
+
+        // Updating an existing rule with an action that has no value: a 400 that says so, not an empty 500.
+        var noValue = new { id = "r3", trigger = new { time = "07:00" }, actions = new[] { new { deviceId = "tasmota:DC4F22D4E5F6", capabilityId = "relay:on_off" } } };
+        var res = await _http.PutAsJsonAsync("/api/automations/r3", noValue);
+        Assert.Equal(HttpStatusCode.BadRequest, res.StatusCode);
+        Assert.Contains("needs a value", await res.Content.ReadAsStringAsync());
+
+        // A sun rule can still be paused and renamed after the location is cleared, and is flagged.
+        Assert.Equal(HttpStatusCode.OK, (await _http.PutAsJsonAsync("/api/automations/r3", Rule(new { sun = "sunset" }))).StatusCode);
+        await _http.PutAsJsonAsync("/api/home/settings", new { clearLocation = true });
+        var rule = (await _http.GetFromJsonAsync<JsonElement>("/api/automations")).EnumerateArray().Single(r => r.GetProperty("id").GetString() == "r3");
+        Assert.True(rule.GetProperty("needsLocation").GetBoolean());
+        var paused = JsonNode.Parse(rule.GetRawText())!.AsObject();
+        paused["enabled"] = false;
+        paused["name"] = "Paused";
+        Assert.Equal(HttpStatusCode.OK, (await _http.PutAsJsonAsync("/api/automations/r3", paused)).StatusCode);
+        paused["trigger"]!["offsetMinutes"] = 10; // a real change still needs the location
+        Assert.Equal(HttpStatusCode.BadRequest, (await _http.PutAsJsonAsync("/api/automations/r3", paused)).StatusCode);
+    }
+
+    [Fact]
     public async Task Forgotten_device_comes_back_as_new_on_its_next_message()
     {
         const string id = "mqtt:c6c6c6000001";

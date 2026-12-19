@@ -112,9 +112,13 @@ describe('schedules', () => {
     const h = home([snap(desc('tasmota:geyser', 'Geyser', [relay]))])
     const g = findGeyser(h)!
     expect(g).toEqual({ deviceId: 'tasmota:geyser', capabilityId: 'relay:on_off' })
-    const rule = { ...geyserTimer(g.deviceId, g.capabilityId), id: 'geyser-timer' }
-    expect(describeRule(h, rule)).toBe('Every weekday at 04:00, turn on Geyser, turn off Geyser after 2 h')
-    expect(ruleProblem(rule, h)).toBeUndefined()
+    const [on, off] = geyserTimer(g.deviceId, g.capabilityId, ['geyser-timer-on'])
+    expect(on).toMatchObject({ id: 'geyser-timer-on-2', name: 'Geyser timer: on' })
+    expect(off).toMatchObject({ id: 'geyser-timer-off', name: 'Geyser timer: off' })
+    expect(describeRule(h, on)).toBe('Every weekday at 04:00, turn on Geyser')
+    expect(describeRule(h, off)).toBe('Every weekday at 06:00, turn off Geyser')
+    expect(ruleProblem(on, h)).toBeUndefined()
+    expect(ruleProblem(off, h)).toBeUndefined()
     expect(findGeyser(home([snap(desc('tasmota:lamp', 'Lamp', [relay]))]))).toBeUndefined()
   })
 })

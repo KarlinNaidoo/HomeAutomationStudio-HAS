@@ -62,8 +62,9 @@ export function HomeView({
     return () => window.removeEventListener('hashchange', onHash)
   }, [])
 
-  // A new page starts at the top, not wherever the last one was scrolled to.
+  // A new page starts at the top, not wherever the last one was scrolled to, and without the previous page's drawer.
   useEffect(() => {
+    setOpenId(null)
     document.documentElement.scrollTop = 0
     document.body.scrollTop = 0
   }, [page])

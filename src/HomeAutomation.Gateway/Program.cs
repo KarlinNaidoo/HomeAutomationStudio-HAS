@@ -28,7 +28,13 @@ builder.Services.AddSingleton<IEventBus>(sp => sp.GetRequiredService<InMemoryEve
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<DeviceRegistry>();
 builder.Services.AddSingleton<HomeEngine>();
-builder.Services.AddSingleton<AutomationEngine>();
+builder.Services.AddSingleton(sp =>
+{
+    var o = sp.GetRequiredService<IOptions<GatewayOptions>>().Value;
+    return new PendingActionStore(Path.Combine(o.DataPath, "pending.json"), sp.GetRequiredService<ILogger<PendingActionStore>>());
+});
+builder.Services.AddSingleton(sp => new AutomationEngine(sp.GetRequiredService<HomeEngine>(), sp.GetRequiredService<ILogger<AutomationEngine>>(),
+    sp.GetRequiredService<TimeProvider>(), pendingStore: sp.GetRequiredService<PendingActionStore>()));
 builder.Services.AddSingleton(sp =>
 {
     var o = sp.GetRequiredService<IOptions<GatewayOptions>>().Value;
@@ -99,8 +105,9 @@ var api = app.MapGroup("/api");
 
 api.MapGet("/live", () => Results.Ok(new { status = "alive" }));
 
-api.MapGet("/health", (HomeEngine engine, MqttConnection mqtt, InMemoryEventBus bus) =>
+api.MapGet("/health", (HomeEngine engine, MqttConnection mqtt, InMemoryEventBus bus, HomeConfigStore home) =>
 {
+    var zoneId = home.Current.Settings.TimeZone;
     var adapters = engine.Health();
     var healthy = mqtt.IsConnected && adapters.Values.All(a => a.Status == HomeAutomation.Core.Adapters.HealthStatus.Healthy);
     return Results.Json(new
@@ -113,6 +120,8 @@ api.MapGet("/health", (HomeEngine engine, MqttConnection mqtt, InMemoryEventBus 
         eventsPublished = bus.PublishedCount,
         droppedEvents = bus.DroppedPerSubscriber().Where(kv => kv.Value > 0).ToDictionary(),
         adapters,
+        // An unknown zone makes schedules run in UTC.
+        timeZone = new { id = zoneId, valid = AutomationScheduler.IsKnownZone(zoneId, out _) },
     }, Json.Options, statusCode: healthy ? 200 : 503);
 });
 
@@ -132,14 +141,17 @@ api.MapPost("/devices/{id}/commands", async (string id, CommandRequest req, Home
 });
 
 // Each rule plus what the hub knows about it: lastRunAt (since the hub started) and the referenced devices it can't find.
-api.MapGet("/automations", (AutomationEngine automations, DeviceRegistry registry)
-    => automations.Rules.Select(r => RuleView(r, automations, registry)).ToList());
+api.MapGet("/automations", (AutomationEngine automations, DeviceRegistry registry, HomeConfigStore home)
+    => automations.Rules.Select(r => RuleView(r, automations, registry, home.Current.Settings)).ToList());
 
 api.MapPut("/automations/{id}", async (string id, AutomationRule rule, AutomationEngine automations, DeviceRegistry registry,
     JsonAutomationStore store, HomeConfigStore home, IEventBus bus, ILogger<Program> log) =>
 {
     if (rule is null) return Bad("the request needs an automation in its body");
     if (rule.Id != id) return Bad("id in path and body differ");
+    // "7:00" is stored as "07:00".
+    if (rule.Trigger?.Time is { } time && AutomationEngine.TryParseTime(time, out var t))
+        rule = rule with { Trigger = rule.Trigger with { Time = t.ToString("HH:mm", System.Globalization.CultureInfo.InvariantCulture) } };
     var previous = automations.Get(id);
     var settings = home.Current.Settings;
     if (AutomationValidation.Validate(rule, registry, previous, settings.Latitude is not null && settings.Longitude is not null) is { } error)
@@ -155,10 +167,10 @@ api.MapPut("/automations/{id}", async (string id, AutomationRule rule, Automatio
     {
         log.LogError(ex, "Saving automation {Id} failed; rolled back", id);
         if (previous is null) automations.Remove(id); else automations.Upsert(previous);
-        return Problem($"the automation could not be saved: {ex.Message}", 500);
+        return Problem("the automation could not be saved; the hub's log has the details", 500);
     }
     bus.Publish(new AutomationsChangedEvent());
-    return Results.Ok(RuleView(rule, automations, registry));
+    return Results.Ok(RuleView(rule, automations, registry, home.Current.Settings));
 });
 
 api.MapDelete("/automations/{id}", async (string id, AutomationEngine automations, JsonAutomationStore store, IEventBus bus, ILogger<Program> log) =>
@@ -173,7 +185,7 @@ api.MapDelete("/automations/{id}", async (string id, AutomationEngine automation
     {
         log.LogError(ex, "Deleting automation {Id} failed; rolled back", id);
         automations.Upsert(previous);
-        return Problem($"the automation could not be deleted: {ex.Message}", 500);
+        return Problem("the automation could not be deleted; the hub's log has the details", 500);
     }
     bus.Publish(new AutomationsChangedEvent());
     return Results.NoContent();
@@ -193,6 +205,8 @@ api.MapPut("/home/settings", async (HomeSettingsPatch patch, HomeConfigStore hom
     if (patch.Currency is not null && string.IsNullOrWhiteSpace(patch.Currency)) return Bad("currency must not be empty");
     if (patch.Latitude is < -90 or > 90 || patch.Latitude is double.NaN) return Bad("latitude must be between -90 and 90");
     if (patch.Longitude is < -180 or > 180 || patch.Longitude is double.NaN) return Bad("longitude must be between -180 and 180");
+    if (patch.ClearLocation != true && (patch.Latitude is null) != (patch.Longitude is null))
+        return Bad("set latitude and longitude together");
     string? timeZone = null;
     if (patch.TimeZone is not null && (timeZone = ToIanaZone(patch.TimeZone)) is null)
         return Bad($"unknown time zone '{patch.TimeZone}'");
@@ -344,9 +358,11 @@ static IResult Problem(string message, int status)
     => Results.Problem(detail: message, statusCode: status, title: status == 400 ? "Bad request" : null,
         extensions: (IDictionary<string, object?>)new Dictionary<string, object?> { ["error"] = message });
 
-static JsonObject RuleView(AutomationRule rule, AutomationEngine automations, DeviceRegistry registry)
+static JsonObject RuleView(AutomationRule rule, AutomationEngine automations, DeviceRegistry registry, HomeSettings settings)
 {
     var node = JsonSerializer.SerializeToNode(rule, Json.Options)!.AsObject();
+    // A sunrise/sunset rule that can't run because the home has no location.
+    node["needsLocation"] = rule.Trigger?.Sun is not null && (settings.Latitude is null || settings.Longitude is null);
     if (automations.LastRunAt(rule.Id) is { } last) node["lastRunAt"] = last;
     node["missingDevices"] = new JsonArray(rule.ReferencedDevices().Where(d => registry.Get(d) is null).Select(d => (JsonNode?)d).ToArray());
     return node;

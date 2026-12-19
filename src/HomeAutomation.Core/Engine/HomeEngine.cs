@@ -96,6 +96,9 @@ public sealed class HomeEngine : IAsyncDisposable
     public async Task<bool> ForgetDeviceAsync(string deviceId, CancellationToken ct = default)
     {
         var adapterId = Registry.Get(deviceId)?.Descriptor.AdapterId ?? deviceId.Split(':')[0];
+        // Registry first: a message that arrives while the adapter forgets re-announces the device as new, and that
+        // fresh announcement must not be removed afterwards.
+        var removed = Registry.Remove(deviceId);
         if (_adapters.TryGetValue(adapterId, out var adapter))
         {
             try { await adapter.ForgetAsync(deviceId, ct).ConfigureAwait(false); }
@@ -104,7 +107,7 @@ public sealed class HomeEngine : IAsyncDisposable
                 _logger.LogWarning(ex, "Adapter {Adapter} failed to forget {Device}", adapterId, deviceId);
             }
         }
-        return Registry.Remove(deviceId);
+        return removed;
     }
 
     public IReadOnlyDictionary<string, AdapterHealth> Health()

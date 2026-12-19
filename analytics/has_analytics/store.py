@@ -52,11 +52,21 @@ class StoreUnavailable(Exception):
     """The database could not be reached or did not answer in time."""
 
 
+#: A counter that drops below this fraction of its previous value was reset; a smaller drop is not a reset.
+RESET_FRACTION = 0.5
+
+
 def energy_step(a: float, b: float, hours: float, max_kw: float = MAX_KW) -> float:
-    """Energy between two readings of a cumulative kWh counter, Prometheus-style: a step down means the counter
-    was reset (power loss, firmware update) and counted ``b`` since; a step larger than ``max_kw`` could deliver in
-    the elapsed time is implausible and counts nothing."""
-    delta = b - a if b >= a else b
+    """Energy between two readings of a cumulative kWh counter. A step down to less than half the previous value
+    is a real reset (firmware update, counter cleared) and counts ``b`` since; a smaller step down is Tasmota
+    restoring a slightly older total after a power loss and counts nothing. A step larger than ``max_kw`` could
+    deliver in the elapsed time is implausible and counts nothing."""
+    if b >= a:
+        delta = b - a
+    elif b < RESET_FRACTION * a:
+        delta = b
+    else:
+        delta = 0.0
     return delta if delta <= max_kw * max(hours, 0.0) else 0.0
 
 
@@ -186,7 +196,8 @@ class TimescaleStore:
             return [{"time": r["time"].isoformat(), "value": r["value_num"] if r["value_num"] is not None else r["value_text"]} for r in recs]
 
     # The readings of one counter from $3 on, plus the last one before $3, each with the step from its predecessor
-    # (same rules as energy_step: a step down is a reset worth the new value, an implausible step counts nothing).
+    # (same rules as energy_step: a drop below half is a reset worth the new value, a smaller drop counts
+    # nothing, an implausible step counts nothing).
     _STEPS_SQL = """
         WITH pts AS (
             (SELECT time, value_num FROM state_history
@@ -201,7 +212,7 @@ class TimescaleStore:
                    (extract(epoch FROM time - lag(time) OVER (ORDER BY time)) / 3600.0)::float8 AS hours
             FROM pts
         ), steps AS (
-            SELECT time, CASE WHEN b >= a THEN b - a ELSE b END AS delta, hours FROM pairs
+            SELECT time, CASE WHEN b >= a THEN b - a WHEN b < $5::float8 * a THEN b ELSE 0 END AS delta, hours FROM pairs
         )
         SELECT time, CASE WHEN delta IS NULL OR delta > $4::float8 * greatest(hours, 0) THEN 0 ELSE delta END AS kwh
         FROM steps WHERE time >= $3"""
@@ -210,7 +221,7 @@ class TimescaleStore:
         async with self._conn() as con:
             v = await con.fetchval(
                 f"SELECT CASE WHEN count(*) = 0 THEN NULL ELSE coalesce(sum(kwh), 0) END FROM ({self._STEPS_SQL}) s",
-                device_id, capability, since, MAX_KW,
+                device_id, capability, since, MAX_KW, RESET_FRACTION,
             )
             return float(v) if v is not None else None
 
@@ -218,9 +229,9 @@ class TimescaleStore:
         async with self._conn() as con:
             # Each step is attributed to the local day of the later reading.
             recs = await con.fetch(
-                f"""SELECT to_char(time AT TIME ZONE $5::text, 'YYYY-MM-DD') AS d, sum(kwh) AS kwh
+                f"""SELECT to_char(time AT TIME ZONE $6::text, 'YYYY-MM-DD') AS d, sum(kwh) AS kwh
                     FROM ({self._STEPS_SQL}) s GROUP BY d""",
-                device_id, capability, _window_start(days, tz), MAX_KW, tz,
+                device_id, capability, _window_start(days, tz), MAX_KW, RESET_FRACTION, tz,
             )
         by_day = {r["d"]: float(r["kwh"] or 0) for r in recs}
         return [{"date": d, "kwh": round(by_day.get(d, 0.0), 4)} for d in _day_keys(days, tz)]

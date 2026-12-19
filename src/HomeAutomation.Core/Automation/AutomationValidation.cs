@@ -19,12 +19,20 @@ public static class AutomationValidation
         if (rule.Actions is null || rule.Actions.Count == 0) return "an automation needs at least one action";
         if (rule.CooldownMs is < 0 or > AutomationEngine.MaxDelayMs) return "cooldownMs must be between 0 and 24 hours";
         if ((rule.Name?.Length ?? 0) > 100) return "the name can be at most 100 characters";
+        // Presence checks first: the comparison with the stored version below needs complete actions.
+        for (var i = 0; i < rule.Actions.Count; i++)
+        {
+            if (rule.Actions[i] is not { } a) return $"action {i + 1} is empty";
+            if (a.Value.ValueKind == JsonValueKind.Undefined) return $"action {i + 1} needs a value";
+        }
+        // Only the name or enabled flag changed: don't re-check devices or the location, so a rule that refers to a
+        // forgotten device, or a sun rule after the location was cleared, can still be paused or renamed.
         var checkDevices = previous is null || !AutomationEngine.SameBehaviour(previous, rule);
         var devices = checkDevices ? registry : null;
 
         if (rule.Trigger.IsSchedule)
         {
-            if (CheckSchedule(rule.Trigger, hasLocation) is { } s) return s;
+            if (CheckSchedule(rule.Trigger, hasLocation || !checkDevices) is { } s) return s;
         }
         else if (CheckMatch(rule.Trigger, "trigger", devices) is { } t) return t;
         for (var i = 0; i < (rule.Conditions?.Count ?? 0); i++)
@@ -38,8 +46,6 @@ public static class AutomationValidation
         {
             var a = rule.Actions[i];
             var label = $"action {i + 1}";
-            if (a is null) return $"{label} is empty";
-            if (a.Value.ValueKind == JsonValueKind.Undefined) return $"{label} needs a value";
             if (a.DelayMs is < 0 or > AutomationEngine.MaxDelayMs) return $"{label}: delayMs must be between 0 and 24 hours";
             if (CheckIds(a.DeviceId, a.CapabilityId, label, devices, out var cap) is { } e) return e;
             if (cap is null) continue; // device checks skipped

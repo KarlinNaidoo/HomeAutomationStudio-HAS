@@ -37,15 +37,20 @@ public sealed class AutomationEngine : IDisposable
     private readonly Dictionary<string, Channel<QueuedAction>> _queues = new(StringComparer.Ordinal);
     private readonly List<Task> _workers = [];
     private readonly CancellationTokenSource _stopping = new();
+    private readonly PendingActionStore? _pendingStore;
     private int _disposed;
 
+    /// <summary>An overdue delayed action that turns something on is dropped after this long (off actions always run).</summary>
+    public static readonly TimeSpan MaxOverdueOn = TimeSpan.FromHours(1);
+
     public AutomationEngine(HomeEngine engine, ILogger<AutomationEngine>? logger = null, TimeProvider? time = null,
-        int maxRunsPerMinute = DefaultMaxRunsPerMinute)
+        int maxRunsPerMinute = DefaultMaxRunsPerMinute, PendingActionStore? pendingStore = null)
     {
         _engine = engine;
         _logger = logger ?? NullLogger<AutomationEngine>.Instance;
         _time = time ?? TimeProvider.System;
         _maxRunsPerMinute = maxRunsPerMinute;
+        _pendingStore = pendingStore;
         _subscription = engine.Bus.Subscribe("automations", OnEvent);
     }
 
@@ -68,15 +73,21 @@ public sealed class AutomationEngine : IDisposable
             _rules[rule.Id] = rule;
             // Renaming or pausing a rule keeps its state, including delayed actions already on their way
             // (a paused "lights off in 10 minutes" still turns the lights off).
-            if (previous is not null && SameBehaviour(previous, rule) && _state.ContainsKey(rule.Id))
+            if (previous is not null && SameBehaviour(previous, rule) && _state.TryGetValue(rule.Id, out var kept))
             {
+                // Re-enabled: changes seen while paused must not count as an edge, so start from the current value.
+                if (!previous.Enabled && rule.Enabled)
+                {
+                    var baseline = Baseline(rule);
+                    lock (kept) kept.LastMatch = baseline;
+                }
                 Reindex();
                 return;
             }
             var fresh = new RuleState { LastMatch = Baseline(rule) };
             if (_state.TryGetValue(rule.Id, out var old))
             {
-                old.Cts.Cancel(); // pending delayed actions belong to the old version of the rule
+                Retire(previous ?? rule, old); // pending delayed actions belong to the old version of the rule
                 lock (old) { fresh.LastRun = old.LastRun; fresh.Runs = old.Runs; }
             }
             _state[rule.Id] = fresh;
@@ -86,17 +97,59 @@ public sealed class AutomationEngine : IDisposable
 
     /// <summary>True when the two versions of a rule differ at most in name and enabled flag.</summary>
     public static bool SameBehaviour(AutomationRule a, AutomationRule b)
-        => JsonSerializer.Serialize(a with { Name = "", Enabled = true }) == JsonSerializer.Serialize(b with { Name = "", Enabled = true });
+    {
+        try
+        {
+            return JsonSerializer.Serialize(a with { Name = "", Enabled = true }) == JsonSerializer.Serialize(b with { Name = "", Enabled = true });
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException or JsonException)
+        {
+            return false; // e.g. an action without a value: not comparable, so treat it as a change
+        }
+    }
 
     public bool Remove(string id)
     {
         lock (_gate)
         {
-            var removed = _rules.TryRemove(id, out _);
-            if (_state.TryRemove(id, out var st)) st.Cts.Cancel();
+            var removed = _rules.TryRemove(id, out var rule);
+            if (_state.TryRemove(id, out var st)) Retire(rule, st);
             Reindex();
             return removed;
         }
+    }
+
+    /// <summary>
+    /// Ends an old rule version: its pending delayed actions that turn something off run now (so an edited or deleted
+    /// "geyser off in 2 hours" can't leave the geyser on), the others are dropped.
+    /// </summary>
+    private void Retire(AutomationRule? rule, RuleState st)
+    {
+        PendingAction[] pending;
+        lock (st) { pending = st.Pending.ToArray(); st.Pending.Clear(); }
+        st.Cts.Cancel();
+        foreach (var p in pending)
+            if (IsOffAction(p.Action)) Enqueue(rule?.Id ?? p.RuleId, p.Action, CancellationToken.None);
+        if (pending.Length > 0) SavePending();
+    }
+
+    /// <summary>True when the action switches something off (false, or "off").</summary>
+    public static bool IsOffAction(AutomationAction action)
+        => action.Value.ValueKind == JsonValueKind.False
+           || (action.Value.ValueKind == JsonValueKind.String && string.Equals(action.Value.GetString(), "off", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>The delayed actions waiting to run.</summary>
+    public IReadOnlyList<PendingAction> PendingActions()
+    {
+        var all = new List<PendingAction>();
+        foreach (var st in _state.Values) lock (st) all.AddRange(st.Pending);
+        return all.OrderBy(p => p.DueAt).ToList();
+    }
+
+    private void SavePending()
+    {
+        if (_pendingStore is null || Volatile.Read(ref _disposed) == 1) return; // on shutdown the file keeps them for the next start
+        _pendingStore.Save(PendingActions());
     }
 
     public void Load(IEnumerable<AutomationRule> rules)
@@ -112,7 +165,38 @@ public sealed class AutomationEngine : IDisposable
                 _state[r.Id] = new RuleState { LastMatch = Baseline(r) };
             }
             Reindex();
+            ReplayPending();
         }
+    }
+
+    /// <summary>
+    /// Restores the delayed actions saved before a restart: overdue ones run now (an overdue "on" only if it is less
+    /// than <see cref="MaxOverdueOn"/> late), the others wait out the rest of their delay. An action whose rule is gone
+    /// runs only if it turns something off.
+    /// </summary>
+    private void ReplayPending()
+    {
+        if (_pendingStore is null) return;
+        var now = _time.GetUtcNow();
+        foreach (var p in _pendingStore.Load())
+        {
+            var off = IsOffAction(p.Action);
+            if (!_state.TryGetValue(p.RuleId, out var st))
+            {
+                if (off) Enqueue(p.RuleId, p.Action, CancellationToken.None);
+                continue;
+            }
+            if (p.DueAt <= now)
+            {
+                if (off || now - p.DueAt <= MaxOverdueOn) Enqueue(p.RuleId, p.Action, st.Token);
+                else _logger.LogWarning("Dropped delayed action of automation {Rule} on {Device}: it was due at {Due}, while the hub was down",
+                    p.RuleId, p.Action.DeviceId, p.DueAt);
+                continue;
+            }
+            lock (st) st.Pending.Add(p);
+            _ = RunDelayedAsync(st, p, st.Token);
+        }
+        SavePending();
     }
 
     /// <summary>
@@ -180,7 +264,15 @@ public sealed class AutomationEngine : IDisposable
     {
         if (trigger.Days is { Count: > 0 } days && !days.Contains((int)local.DayOfWeek)) return false;
         if (trigger.Time is { } time)
-            return TryParseTime(time, out var t) && t.Hour == local.Hour && t.Minute == local.Minute;
+        {
+            if (!TryParseTime(time, out var t)) return false;
+            if (t.Hour == local.Hour && t.Minute == local.Minute) return true;
+            // Clocks going forward skip local times (02:00 -> 03:00): a time inside the gap fires in the first minute after it.
+            var before = TimeZoneInfo.ConvertTime(minuteUtc.AddMinutes(-1), context.Zone);
+            if (local.DateTime - before.DateTime <= TimeSpan.FromMinutes(1)) return false;
+            var target = local.Date + t.ToTimeSpan();
+            return target > before.DateTime && target < local.DateTime;
+        }
         if (trigger.Sun is not { } sun || context.Latitude is not { } lat || context.Longitude is not { } lon) return false;
         var sunrise = string.Equals(sun, "sunrise", StringComparison.OrdinalIgnoreCase);
         var offset = TimeSpan.FromMinutes(trigger.OffsetMinutes ?? 0);
@@ -222,26 +314,42 @@ public sealed class AutomationEngine : IDisposable
         }
         _engine.Bus.Publish(new AutomationTriggeredEvent(rule.Id, triggerDeviceId));
         var token = st.Token;
+        var delayed = new List<PendingAction>();
         foreach (var action in rule.Actions)
         {
-            if (action.DelayMs > 0) _ = RunDelayedAsync(rule, action, token);
-            else Enqueue(rule, action, token);
+            if (action.DelayMs > 0)
+            {
+                var p = new PendingAction { Id = Guid.NewGuid().ToString("N"), RuleId = rule.Id, Action = action, DueAt = now.AddMilliseconds(action.DelayMs) };
+                lock (st) st.Pending.Add(p);
+                delayed.Add(p);
+            }
+            else Enqueue(rule.Id, action, token);
+        }
+        if (delayed.Count > 0)
+        {
+            SavePending();
+            foreach (var p in delayed) _ = RunDelayedAsync(st, p, token);
         }
         return true;
     }
 
-    private async Task RunDelayedAsync(AutomationRule rule, AutomationAction action, CancellationToken ct)
+    private async Task RunDelayedAsync(RuleState st, PendingAction p, CancellationToken ct)
     {
         try
         {
-            await Task.Delay(TimeSpan.FromMilliseconds(action.DelayMs), _time, ct).ConfigureAwait(false);
-            Enqueue(rule, action, ct);
+            var wait = p.DueAt - _time.GetUtcNow();
+            if (wait > TimeSpan.Zero) await Task.Delay(wait, _time, ct).ConfigureAwait(false);
+            bool mine;
+            lock (st) mine = st.Pending.Remove(p);
+            if (!mine) return; // already run or dropped when the rule changed
+            Enqueue(p.RuleId, p.Action, ct);
+            SavePending();
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
     }
 
     /// <summary>Queues an action on its device's ordered queue; one worker per device runs them one after another.</summary>
-    private void Enqueue(AutomationRule rule, AutomationAction action, CancellationToken ct)
+    private void Enqueue(string ruleId, AutomationAction action, CancellationToken ct)
     {
         Channel<QueuedAction> queue;
         lock (_queues)
@@ -255,7 +363,7 @@ public sealed class AutomationEngine : IDisposable
                 _workers.Add(Task.Run(() => WorkerAsync(reader)));
             }
         }
-        queue.Writer.TryWrite(new QueuedAction(rule, action, ct));
+        queue.Writer.TryWrite(new QueuedAction(ruleId, action, ct));
     }
 
     private async Task WorkerAsync(ChannelReader<QueuedAction> reader)
@@ -268,24 +376,24 @@ public sealed class AutomationEngine : IDisposable
                 using var linked = CancellationTokenSource.CreateLinkedTokenSource(item.Token, _stopping.Token);
                 try
                 {
-                    await RunAction(item.Rule, item.Action, linked.Token).ConfigureAwait(false);
+                    await RunAction(item.RuleId, item.Action, linked.Token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (linked.IsCancellationRequested) { }
                 catch (Exception ex)
                 {
-                    _logger.LogError(ex, "Automation {Rule} failed", item.Rule.Id);
+                    _logger.LogError(ex, "Automation {Rule} failed", item.RuleId);
                 }
             }
         }
         catch (OperationCanceledException) when (_stopping.IsCancellationRequested) { }
     }
 
-    private async Task RunAction(AutomationRule rule, AutomationAction action, CancellationToken ct)
+    private async Task RunAction(string ruleId, AutomationAction action, CancellationToken ct)
     {
-        var result = await _engine.ExecuteAsync(new DeviceCommand(action.DeviceId, action.CapabilityId, action.Value), $"automation:{rule.Id}", ct)
+        var result = await _engine.ExecuteAsync(new DeviceCommand(action.DeviceId, action.CapabilityId, action.Value), $"automation:{ruleId}", ct)
             .ConfigureAwait(false);
         if (!result.Success)
-            _logger.LogWarning("Automation {Rule} action on {Device}/{Cap} failed: {Error}", rule.Id, action.DeviceId, action.CapabilityId, result.Error);
+            _logger.LogWarning("Automation {Rule} action on {Device}/{Cap} failed: {Error}", ruleId, action.DeviceId, action.CapabilityId, result.Error);
     }
 
     private bool ConditionsHold(AutomationRule rule)
@@ -329,7 +437,8 @@ public sealed class AutomationEngine : IDisposable
         _ => null,
     };
 
-    /// <summary>Stops the engine: no new runs, pending delayed actions are cancelled, the device workers stop.</summary>
+    /// <summary>Stops the engine: no new runs, the device workers stop, pending delayed actions are cancelled here but stay
+    /// in the pending-actions file, so the next start replays them.</summary>
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) == 1) return;
@@ -350,7 +459,7 @@ public sealed class AutomationEngine : IDisposable
         catch (AggregateException) { }
     }
 
-    private sealed record QueuedAction(AutomationRule Rule, AutomationAction Action, CancellationToken Token);
+    private sealed record QueuedAction(string RuleId, AutomationAction Action, CancellationToken Token);
 
     private sealed class RuleState
     {
@@ -361,6 +470,8 @@ public sealed class AutomationEngine : IDisposable
         /// <summary>Local "yyyy-MM-dd HH:mm" of the last schedule match, so a minute never fires twice.</summary>
         public string? LastScheduledMinute;
         public Queue<DateTimeOffset> Runs = new();
+        /// <summary>Delayed actions of this rule version that are waiting to run.</summary>
+        public readonly List<PendingAction> Pending = [];
 
         /// <summary>Token for this rule version's actions; cancelled when the rule is replaced or removed.</summary>
         public CancellationToken Token => Cts.Token;

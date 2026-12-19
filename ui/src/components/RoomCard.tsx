@@ -62,7 +62,7 @@ export function RoomCard({ home, name, icon, devices, selected, outdoor, footerA
       </div>
       <footer className="room-card-foot">
         <span>{summary}</span>
-        {climate.lux !== undefined && <span>{Math.round(climate.lux)} lx</span>}
+        {climate.lux !== undefined && <span title="Light level">Light {Math.round(climate.lux)} lx</span>}
         {footerAction}
       </footer>
     </section>

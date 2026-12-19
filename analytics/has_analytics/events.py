@@ -60,6 +60,10 @@ def rows_from_event(payload: bytes | str) -> list[StateRow]:
             rows.append(StateRow(ts, device, cap, num, text))
         return rows
     if kind == "availability_changed":
+        # A stale flag toggling (device quiet for a while, then heard again) is not an online/offline change:
+        # it must not show up as availability history.
+        if evt.get("onlineChanged") is False:
+            return []
         num, _ = _to_columns(bool(evt.get("online")))
         return [StateRow(ts, device, "_online", num, None)]
     return []

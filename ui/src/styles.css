@@ -11,7 +11,7 @@
   --glass: rgba(255, 255, 255, 0.04);
   --glass-strong: rgba(22, 26, 38, 0.72);
   /* Overlays (drawers, sheets) need to stay readable over busy content. */
-  --overlay-bg: rgba(18, 22, 33, 0.9);
+  --overlay-bg: rgba(16, 20, 30, 0.97);
   /* The bottom nav floats over content: opaque enough that text behind it never reads crisply. */
   --nav-bg: rgba(18, 22, 33, 0.86);
   --glass-inset: rgba(255, 255, 255, 0.04);
@@ -53,7 +53,11 @@
   --text-3: #8a93a6;
   --glass: rgba(255, 255, 255, 0.55);
   --glass-strong: rgba(255, 255, 255, 0.82);
-  --overlay-bg: rgba(248, 250, 253, 0.95);
+  --overlay-bg: rgba(248, 250, 253, 0.985);
+  /* Status colours dark enough for text on the light background (at least 4.5:1). */
+  --ok: #0b6e43;
+  --warn: #7a4f00;
+  --bad: #b42318;
   --nav-bg: rgba(248, 250, 253, 0.88);
   --glass-inset: rgba(255, 255, 255, 0.5);
   --glass-border: rgba(255, 255, 255, 0.75);
@@ -357,6 +361,8 @@ select option { background: var(--bg); color: var(--text); }
 .token.when { background: rgba(91, 140, 255, 0.18); color: var(--accent); }
 .token.if { background: rgba(251, 179, 21, 0.16); color: #e0a000; }
 .token.then { background: rgba(60, 207, 142, 0.16); color: #22a86d; }
+:root[data-theme='light'] .token.if { color: var(--warn); }
+:root[data-theme='light'] .token.then { color: var(--ok); }
 .step { display: grid; grid-template-columns: 96px 1fr auto; gap: 12px; align-items: start; padding: 14px; border-radius: var(--radius); background: var(--glass-inset); border: 1px solid var(--glass-border); }
 .step > .token { justify-self: start; margin-top: 8px; }
 .step-fields { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
@@ -647,5 +653,9 @@ select option { background: var(--bg); color: var(--text); }
 .dot.stale { background: var(--warn); }
 .stale-hint { display: block; font-size: 0.75rem; color: var(--warn); }
 .confirm-detail { flex-basis: 100%; font-size: 0.8rem; color: var(--warn); }
-fieldset.field.coords { border: 0; padding: 0; margin: 0; grid-template-columns: auto 1fr; align-items: center; column-gap: 10px; }
+/* A fieldset's default min-width is min-content, which pushes the form wider than a phone screen. */
+fieldset { min-width: 0; min-inline-size: 0; }
+fieldset.field.coords { border: 0; padding: 0; margin: 0; min-width: 0; min-inline-size: 0; grid-template-columns: auto minmax(0, 1fr); align-items: center; column-gap: 10px; }
 fieldset.field.coords legend { grid-column: 1 / -1; padding: 0; margin-bottom: 6px; }
+fieldset.field.coords input { min-width: 0; width: 100%; }
+fieldset.field.coords legend { white-space: normal; max-width: 100%; }

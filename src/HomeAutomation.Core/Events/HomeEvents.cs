@@ -27,6 +27,8 @@ public sealed record StateChangedEvent(string DeviceId, IReadOnlyDictionary<stri
 public sealed record AvailabilityChangedEvent(string DeviceId, bool Online) : HomeEvent
 {
     public bool Stale { get; init; }
+    /// <summary>False when only the stale flag changed: not an online/offline transition (history skips these).</summary>
+    public bool OnlineChanged { get; init; } = true;
 }
 public sealed record CommandIssuedEvent(DeviceCommand Command, CommandResult Result, string Source) : HomeEvent;
 public sealed record AutomationTriggeredEvent(string AutomationId, string TriggerDeviceId) : HomeEvent;

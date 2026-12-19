@@ -230,13 +230,18 @@ export function readingsSummary(home: Pick<HomeState, 'devices' | 'pending'> & P
   const caps = readingCapabilities(d).filter((c) => c.kind === 'measurement')
   const classCount = new Map<string, number>()
   for (const c of caps) classCount.set(c.deviceClass ?? c.unit ?? '', (classCount.get(c.deviceClass ?? c.unit ?? '') ?? 0) + 1)
-  return caps
-    .slice(0, max)
+  const shown = caps.slice(0, max)
+  // Two different readings in the same unit ("3 % · 75 %") need their names: "Soil 3 % · Humidity 75,2 %".
+  const unitCount = new Map<string, number>()
+  for (const c of shown) if (c.unit && !isTemperature(c)) unitCount.set(c.unit, (unitCount.get(c.unit) ?? 0) + 1)
+  return shown
     .map((c) => {
       const v = effectiveValue(home, id, c.id)
       const text = isTemperature(c) ? shortTemp(v) : formatValue(c, v)
-      if ((classCount.get(c.deviceClass ?? c.unit ?? '') ?? 0) < 2) return text
-      return `${shortPart(componentLabel(home, id, c.component, d.descriptor.metadata?.[`name.${c.component}`]), c.deviceClass)} ${text}`
+      if ((classCount.get(c.deviceClass ?? c.unit ?? '') ?? 0) >= 2)
+        return `${shortPart(componentLabel(home, id, c.component, d.descriptor.metadata?.[`name.${c.component}`]), c.deviceClass)} ${text}`
+      if (c.unit && (unitCount.get(c.unit) ?? 0) >= 2) return `${shortPart(capabilityName(home, d, c), c.deviceClass)} ${text}`
+      return text
     })
     .join(' · ')
 }

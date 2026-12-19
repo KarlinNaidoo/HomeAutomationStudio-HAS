@@ -83,6 +83,8 @@ export interface AutomationRule {
   lastRunAt?: string | null
   /** Read-only: devices the rule refers to that the hub no longer knows. */
   missingDevices?: string[]
+  /** A sunrise/sunset rule that can't run because the home has no location (reported by the hub). */
+  needsLocation?: boolean
 }
 
 export interface Room {

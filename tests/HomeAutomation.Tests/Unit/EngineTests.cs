@@ -48,6 +48,31 @@ public class EngineTests
         Assert.Equal(1, calls);
     }
 
+    private sealed class ReannouncingAdapter : IDeviceAdapter
+    {
+        public string Id => "a";
+        public IAdapterContext Ctx = null!;
+        public Task StartAsync(IAdapterContext context, CancellationToken ct) { Ctx = context; return Task.CompletedTask; }
+        public Task<CommandResult> ExecuteAsync(DeviceCommand c, DeviceDescriptor d, CancellationToken ct) => Task.FromResult(CommandResult.Ok);
+        public AdapterHealth GetHealth() => AdapterHealth.Healthy(1);
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        // A message from the device arrives while the adapter is forgetting it: the device announces itself again.
+        public async Task ForgetAsync(string deviceId, CancellationToken ct)
+            => await Ctx.DeviceDiscoveredAsync(new DeviceDescriptor { Id = deviceId, Name = "D again", AdapterId = "a", Capabilities = [] });
+    }
+
+    [Fact]
+    public async Task Forget_keeps_a_device_that_reannounced_itself_meanwhile()
+    {
+        var bus = new InMemoryEventBus();
+        var engine = new HomeEngine(bus, new DeviceRegistry(bus));
+        var a = new ReannouncingAdapter();
+        await engine.AddAdapterAsync(a);
+        await a.Ctx.DeviceDiscoveredAsync(new DeviceDescriptor { Id = "a:1", Name = "D", AdapterId = "a", Capabilities = [] });
+        Assert.True(await engine.ForgetDeviceAsync("a:1"));
+        Assert.Equal("D again", engine.Registry.Get("a:1")?.Descriptor.Name);
+    }
+
     [Fact]
     public async Task Offline_device_rejects_commands()
     {

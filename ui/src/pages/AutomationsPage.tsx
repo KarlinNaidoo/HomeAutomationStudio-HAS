@@ -66,7 +66,30 @@ export function AutomationsPage({ home, onChanged }: { home: HomeState; onChange
   }
 
   const geyser = findGeyser(home)
-  const templates = geyser && !rules.some((r) => r.name.toLowerCase() === 'geyser timer') ? [geyserTimer(geyser.deviceId, geyser.capabilityId)] : []
+  const hasGeyserTimer = rules.some((r) => /^geyser timer/i.test(r.name))
+  const [creating, setCreating] = useState(false)
+  // Two schedule rules (on, then off), both saved on the hub: an "off" can't be lost to a restart the way a 2 h delayed
+  // action inside one rule could.
+  const createGeyserTimer = async () => {
+    if (!geyser || creating) return
+    setCreating(true)
+    const [on, off] = geyserTimer(geyser.deviceId, geyser.capabilityId, rules.map((r) => r.id))
+    try {
+      await api.saveAutomation(on)
+      try {
+        await api.saveAutomation(off)
+      } catch (e) {
+        await api.deleteAutomation(on.id).catch(() => {})
+        throw e
+      }
+      setError(undefined)
+    } catch (e) {
+      setError(`Couldn’t create the geyser timer: ${(e as Error).message}`)
+    } finally {
+      setCreating(false)
+    }
+    reload()
+  }
 
   return (
     <>
@@ -84,15 +107,13 @@ export function AutomationsPage({ home, onChanged }: { home: HomeState; onChange
           {error}
         </p>
       )}
-      {templates.length > 0 && !editing && (
+      {geyser && !hasGeyserTimer && !editing && (
         <div className="templates" aria-label="Quick start">
           <span className="muted">Quick start:</span>
-          {templates.map((t) => (
-            <button key={t.name} type="button" className="btn small" onClick={() => setEditing(t)}>
-              <Icon name="clock" size={14} /> {t.name}
-              <span className="muted">· {describeSchedule(t.trigger)}</span>
-            </button>
-          ))}
+          <button type="button" className="btn small" disabled={creating} onClick={createGeyserTimer}>
+            <Icon name="clock" size={14} /> Geyser timer
+            <span className="muted">· on 04:00, off 06:00 on weekdays</span>
+          </button>
         </div>
       )}
       {rules.length === 0 && !editing && (
@@ -118,6 +139,11 @@ export function AutomationsPage({ home, onChanged }: { home: HomeState; onChange
               <RuleSentence home={home} rule={r} />
               <p className="rule-meta muted">
                 <Icon name="clock" size={13} /> {r.lastRunAt ? `Last ran ${formatWhen(r.lastRunAt)}` : 'Never ran'}
+                {r.needsLocation && (
+                  <span className="pill warn" title="Sunrise and sunset need your home’s location. Until it is set, this automation doesn’t run.">
+                    <Icon name="alert" size={12} /> Needs location · <a href="#/settings">Settings</a>
+                  </span>
+                )}
                 {missing.length > 0 && (
                   <span className="pill bad" title="A device this automation uses was forgotten or replaced. Edit it, pause it or delete it.">
                     <Icon name="alert" size={12} /> {missing.length === 1 ? 'Device missing' : `${missing.length} devices missing`}
@@ -203,20 +229,18 @@ export function findGeyser(home: HomeState): { deviceId: string; capabilityId: s
   return undefined
 }
 
-/** On at 04:00 on weekdays, off again two hours later: one rule with a delayed second action. */
-export function geyserTimer(deviceId: string, capabilityId: string): AutomationRule {
-  return {
-    id: '',
-    name: 'Geyser timer',
+/** On at 04:00 and off at 06:00 on weekdays: two schedule rules, so the "off" never depends on a pending delay. */
+export function geyserTimer(deviceId: string, capabilityId: string, takenIds: string[] = []): [AutomationRule, AutomationRule] {
+  const rule = (suffix: 'on' | 'off', time: string, value: boolean): AutomationRule => ({
+    id: uniqueId(`geyser-timer-${suffix}`, takenIds),
+    name: `Geyser timer: ${suffix}`,
     enabled: true,
-    trigger: { deviceId: '', capabilityId: '', time: '04:00', days: [...WEEKDAYS] },
+    trigger: { deviceId: '', capabilityId: '', time, days: [...WEEKDAYS] },
     conditions: [],
-    actions: [
-      { deviceId, capabilityId, value: true },
-      { deviceId, capabilityId, value: false, delayMs: 2 * 3_600_000 },
-    ],
+    actions: [{ deviceId, capabilityId, value }],
     cooldownMs: 0,
-  }
+  })
+  return [rule('on', '04:00', true), rule('off', '06:00', false)]
 }
 
 function capOf(home: HomeState, deviceId: string, capabilityId: string): Capability | undefined {
@@ -387,6 +411,8 @@ function RuleEditor({
       ),
     [home, inUse.join('|')],
   )
+  // Commands to an offline device would fail: actions only offer online devices, plus any this rule already uses.
+  const actionDevices = useMemo(() => devices.filter((d) => d.online || inUse.includes(d.descriptor.id)), [devices, inUse.join('|')])
   const problem = ruleProblem(rule, home)
   // Validation problems update live once the user tried to save; otherwise show what the hub said.
   const message = attempted && problem ? problem : error
@@ -487,7 +513,7 @@ function RuleEditor({
             <span className="token then">{i === 0 ? 'Then' : 'and'}</span>
             <ActionEditor
               home={home}
-              devices={devices}
+              devices={actionDevices}
               value={a}
               index={i}
               onChange={(v) => setRule({ ...rule, actions: rule.actions.map((x, j) => (j === i ? v : x)) })}
@@ -577,7 +603,7 @@ function DeviceCapPicker({
         <option value="">Choose a device…</option>
         {eligible.map((d) => (
           <option key={d.descriptor.id} value={d.descriptor.id}>
-            {labelWithTag(home, d.descriptor.id)}
+            {pickerLabel(home, d)}
           </option>
         ))}
       </select>
@@ -592,6 +618,12 @@ function DeviceCapPicker({
       )}
     </>
   )
+}
+
+/** The device's name for a picker, marked "(offline)" when it is offline. */
+export function pickerLabel(home: HomeState, d: HomeState['devices'][string]): string {
+  const label = labelWithTag(home, d.descriptor.id)
+  return d.online || /\(offline\)$/.test(label) ? label : `${label} (offline)`
 }
 
 function MatchEditor({
@@ -763,7 +795,11 @@ function ScheduleEditor({ home, value, onChange }: { home: HomeState; value: Tri
             <option value="sunrise">sunrise</option>
             <option value="sunset">sunset</option>
           </select>
-          {noLocation && <p className="muted schedule-note">Sunrise and sunset need your home’s location: add it in Settings.</p>}
+          {noLocation && (
+            <p className="muted schedule-note">
+              Sunrise and sunset need your home’s location: <a href="#/settings">add it in Settings</a>.
+            </p>
+          )}
         </>
       ) : (
         <input

@@ -201,6 +201,116 @@ public class AutomationEngineTests
         Assert.NotNull(auto.LastRunAt(delayed.Id));
     }
 
+    private static AutomationRule DelayedOff(int delayMs) => MotionRule() with
+    {
+        Actions =
+        [
+            new AutomationAction { DeviceId = "fake:light", CapabilityId = "light:on_off", Value = J("true") },
+            new AutomationAction { DeviceId = "fake:light", CapabilityId = "light:on_off", Value = J("false"), DelayMs = delayMs },
+        ],
+    };
+
+    [Fact]
+    public async Task Pending_off_actions_run_now_when_the_rule_is_edited_or_deleted()
+    {
+        var (_, auto, fake) = await Setup();
+        auto.Upsert(DelayedOff(60_000));
+        await Set(fake, "motion:binary_state", true);
+        await Wait.UntilAsync(() => fake.Commands.Count == 1);
+        Assert.Single(auto.PendingActions());
+        Assert.True(auto.Remove("motion-light"));
+        await Wait.UntilAsync(() => fake.Commands.Count == 2, because: "the pending off ran when the rule was deleted");
+        Assert.Equal(false, fake.Commands[1].Value);
+        Assert.Empty(auto.PendingActions());
+
+        auto.Upsert(DelayedOff(60_000));
+        await Set(fake, "motion:binary_state", false);
+        await Set(fake, "motion:binary_state", true);
+        await Wait.UntilAsync(() => fake.Commands.Count == 3);
+        auto.Upsert(DelayedOff(30_000)); // a real change
+        await Wait.UntilAsync(() => fake.Commands.Count == 4, because: "the pending off ran when the rule was edited");
+        Assert.Equal(false, fake.Commands[3].Value);
+    }
+
+    [Fact]
+    public async Task Pending_actions_survive_a_restart()
+    {
+        var path = Path.Combine(Directory.CreateTempSubdirectory("has-pending").FullName, "pending.json");
+        var (engine, _, fake) = await Setup();
+        var store = new PendingActionStore(path);
+        var auto = new AutomationEngine(engine, pendingStore: store);
+        auto.Load([DelayedOff(60_000)]);
+        await Set(fake, "motion:binary_state", true);
+        await Wait.UntilAsync(() => fake.Commands.Count == 1);
+        Assert.Single(store.Load());
+        auto.Dispose(); // shutdown keeps the file
+        Assert.Single(store.Load());
+
+        // Next start: an overdue off runs at once; a future one waits; an overdue "on" from long ago is dropped.
+        var saved = store.Load()[0];
+        store.Save(
+        [
+            saved with { DueAt = DateTimeOffset.UtcNow.AddMinutes(-5) },
+            saved with { Id = "later", DueAt = DateTimeOffset.UtcNow.AddHours(1) },
+            saved with { Id = "stale-on", Action = saved.Action with { Value = J("true") }, DueAt = DateTimeOffset.UtcNow.AddHours(-3) },
+        ]);
+        var restarted = new AutomationEngine(engine, pendingStore: store);
+        restarted.Load([DelayedOff(60_000)]);
+        await Wait.UntilAsync(() => fake.Commands.Count == 2, because: "the overdue off was replayed");
+        Assert.Equal(false, fake.Commands[1].Value);
+        Assert.Equal("later", Assert.Single(restarted.PendingActions()).Id);
+        Assert.Equal("later", Assert.Single(store.Load()).Id);
+        await Task.Delay(100);
+        Assert.Equal(2, fake.Commands.Count);
+        restarted.Dispose();
+    }
+
+    [Fact]
+    public async Task Re_enabling_a_rule_does_not_fire_on_a_change_seen_while_paused()
+    {
+        var (_, auto, fake) = await Setup();
+        var hot = MotionRule() with { Trigger = new StateMatch { DeviceId = "fake:sensor", CapabilityId = "temp:measurement", Above = 28 } };
+        await Set(fake, "temp:measurement", 25.0);
+        await Task.Delay(50);
+        auto.Upsert(hot);
+        auto.Upsert(hot with { Enabled = false });
+        await Set(fake, "temp:measurement", 30.0);   // crossed while paused
+        await Task.Delay(80);                        // let the engine see it while paused
+        auto.Upsert(hot);                            // re-enabled while already hot
+        await Set(fake, "temp:measurement", 31.0);   // still hot: no new edge
+        await Task.Delay(80);
+        Assert.Empty(fake.Commands);
+        await Set(fake, "temp:measurement", 20.0);
+        await Set(fake, "temp:measurement", 29.0);
+        await Wait.UntilAsync(() => fake.Commands.Count == 1);
+    }
+
+    [Fact]
+    public async Task Validation_with_a_previous_version_handles_missing_values_and_cleared_location()
+    {
+        var (engine, _, _) = await Setup();
+        var stored = MotionRule();
+        var noValue = stored with { Actions = [new AutomationAction { DeviceId = "fake:light", CapabilityId = "light:on_off" }] };
+        Assert.Contains("needs a value", AutomationValidation.Validate(noValue, engine.Registry, previous: stored));
+        Assert.False(AutomationEngine.SameBehaviour(stored, noValue));
+
+        var sun = ScheduleRule(new StateMatch { Sun = "sunset" });
+        Assert.Null(AutomationValidation.Validate(sun with { Enabled = false, Name = "x" }, engine.Registry, previous: sun, hasLocation: false));
+        Assert.Contains("latitude", AutomationValidation.Validate(sun with { CooldownMs = 1 }, engine.Registry, previous: sun, hasLocation: false));
+    }
+
+    [Fact]
+    public async Task Time_in_the_spring_forward_gap_fires_right_after_it()
+    {
+        var (_, auto, _) = await Setup();
+        auto.Upsert(ScheduleRule(new StateMatch { Time = "01:30" }));
+        var ctx = new ScheduleContext(TimeZoneInfo.FindSystemTimeZoneById("Europe/London"));
+        // 29 Mar 2026: 01:00 GMT jumps to 02:00 BST, so 01:30 never happens.
+        var start = DateTimeOffset.Parse("2026-03-29T00:00:00Z");
+        var firedAt = Enumerable.Range(0, 180).Select(m => start.AddMinutes(m)).Where(t => auto.RunSchedule(t, ctx) == 1).ToList();
+        Assert.Equal([DateTimeOffset.Parse("2026-03-29T01:00:00Z")], firedAt);
+    }
+
     [Fact]
     public async Task Actions_on_one_device_keep_their_order()
     {

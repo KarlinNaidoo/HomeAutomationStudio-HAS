@@ -3,6 +3,7 @@ import { api } from '../lib/api'
 import { formatDay, formatDayOfMonth, formatKwh, formatMoney, formatPower, formatWeekday, monthlyEstimateKwh } from '../lib/format'
 import { labelWithTag } from '../lib/devices'
 import type { HomeState } from '../lib/homeState'
+import { displayName } from '../lib/homeState'
 import { Icon } from '../lib/icons'
 import { useHistory } from '../lib/useHistory'
 import type { EnergySummary } from '../lib/types'
@@ -47,7 +48,7 @@ export function EnergyPage({ home, onOpen }: { home: HomeState; onOpen: (id: str
   const currency = summary?.currency ?? home.config.settings.currency
   const tariff = summary?.tariffPerKwh ?? home.config.settings.tariffPerKwh
   const livePower = Object.values(home.devices).reduce((s, d) => s + (typeof d.state['energy_power:measurement'] === 'number' ? (d.state['energy_power:measurement'] as number) : 0), 0)
-  const biggest = summary?.meters.slice().sort((a, b) => (b.powerW ?? 0) - (a.powerW ?? 0))[0]
+  const biggest = visibleMeters(home, summary?.meters ?? []).slice().sort((a, b) => (b.powerW ?? 0) - (a.powerW ?? 0))[0]
 
   return (
     <>
@@ -101,12 +102,28 @@ export function EnergyPage({ home, onOpen }: { home: HomeState; onOpen: (id: str
       </section>
 
       <div className="grid-2">
-        {summary?.meters.map((m) => (
+        {visibleMeters(home, summary?.meters ?? []).map((m) => (
           <MeterCard key={m.deviceId} home={home} meter={m} currency={currency} tariff={tariff} onOpen={onOpen} />
         ))}
       </div>
     </>
   )
+}
+
+type Meter = EnergySummary['meters'][number]
+
+/**
+ * Meters worth a card: an offline meter named like an online one (a replaced board, an old simulator) is left out
+ * when it has no energy in the range, so "Geyser (offline)" doesn't sit next to the real Geyser.
+ */
+export function visibleMeters(home: Pick<HomeState, 'devices' | 'config'>, meters: Meter[]): Meter[] {
+  const key = (id: string, fallback: string) => (home.devices[id] ? displayName(home, id) : (home.config.devices[id]?.name ?? fallback)).trim().toLowerCase()
+  const onlineNames = new Set(meters.filter((m) => home.devices[m.deviceId]?.online).map((m) => key(m.deviceId, m.name)))
+  return meters.filter((m) => {
+    if (home.devices[m.deviceId]?.online) return true
+    const hasData = m.days.some((d) => d.kwh > 0)
+    return hasData || !onlineNames.has(key(m.deviceId, m.name))
+  })
 }
 
 /** The meter's name as the user knows it, tagged when two meters share a name. */

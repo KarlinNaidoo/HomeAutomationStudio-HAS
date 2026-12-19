@@ -87,6 +87,7 @@ public class DeviceRegistryTests
         }, 3);
         var avail = events.OfType<AvailabilityChangedEvent>().ToList();
         Assert.Equal([false, true], avail.Select(a => a.Online));
+        Assert.All(avail, a => Assert.True(a.OnlineChanged));
     }
 
     [Fact]
@@ -112,6 +113,7 @@ public class DeviceRegistryTests
         var evt = Assert.IsType<AvailabilityChangedEvent>(Assert.Single(events));
         Assert.True(evt.Online);
         Assert.True(evt.Stale);
+        Assert.False(evt.OnlineChanged);   // not an online/offline transition: kept out of availability history
 
         reg.ApplyState("x:lamp", new Dictionary<string, object?> { ["light:on_off"] = true });
         Assert.False(reg.Get("x:lamp")!.Stale);

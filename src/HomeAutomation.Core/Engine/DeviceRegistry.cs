@@ -82,7 +82,7 @@ public sealed class DeviceRegistry(IEventBus bus, TimeProvider? time = null)
                 Stale = false,
             };
         }
-        if (becameOnline || wasStale) bus.Publish(new AvailabilityChangedEvent(deviceId, true) { Timestamp = now });
+        if (becameOnline || wasStale) bus.Publish(new AvailabilityChangedEvent(deviceId, true) { OnlineChanged = becameOnline, Timestamp = now });
         if (diff is null) return ImmutableDictionary<string, object?>.Empty;
         bus.Publish(new StateChangedEvent(deviceId, diff) { Timestamp = now });
         return diff;
@@ -92,10 +92,12 @@ public sealed class DeviceRegistry(IEventBus bus, TimeProvider? time = null)
     {
         if (!_devices.TryGetValue(deviceId, out var entry)) return;
         var now = _time.GetUtcNow();
+        bool onlineChanged;
         lock (entry)
         {
             // "online" is a sign of life ("offline" usually comes from the broker's last will, not the device).
-            var changed = entry.Snapshot.Online != online || (online && entry.Snapshot.Stale);
+            onlineChanged = entry.Snapshot.Online != online;
+            var changed = onlineChanged || (online && entry.Snapshot.Stale);
             entry.Snapshot = entry.Snapshot with
             {
                 Online = online,
@@ -104,7 +106,7 @@ public sealed class DeviceRegistry(IEventBus bus, TimeProvider? time = null)
             };
             if (!changed) return;
         }
-        bus.Publish(new AvailabilityChangedEvent(deviceId, online) { Timestamp = now });
+        bus.Publish(new AvailabilityChangedEvent(deviceId, online) { OnlineChanged = onlineChanged, Timestamp = now });
     }
 
     /// <summary>Sets the advisory stale flag (silent for too long). Does not change Online.</summary>
@@ -118,7 +120,7 @@ public sealed class DeviceRegistry(IEventBus bus, TimeProvider? time = null)
             entry.Snapshot = entry.Snapshot with { Stale = stale };
             online = entry.Snapshot.Online;
         }
-        bus.Publish(new AvailabilityChangedEvent(deviceId, online) { Stale = stale, Timestamp = _time.GetUtcNow() });
+        bus.Publish(new AvailabilityChangedEvent(deviceId, online) { Stale = stale, OnlineChanged = false, Timestamp = _time.GetUtcNow() });
     }
 
     internal static bool ValueEquals(object? a, object? b)

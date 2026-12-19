@@ -34,7 +34,14 @@ public sealed class AutomationScheduler(
             last = minute; // only the current minute: no catch-up after a long sleep
             try
             {
-                var fired = automations.RunSchedule(minute, Context(home.Current.Settings));
+                var settings = home.Current.Settings;
+                var context = Context(settings, out var zoneValid);
+                if (!zoneValid && _warnedZone != settings.TimeZone)
+                {
+                    _warnedZone = settings.TimeZone;
+                    logger.LogWarning("Unknown time zone '{Zone}': schedules run in UTC until it is fixed in Settings", settings.TimeZone);
+                }
+                var fired = automations.RunSchedule(minute, context);
                 if (fired > 0) logger.LogInformation("Schedule fired {Count} automation(s) at {Minute:HH:mm} UTC", fired, minute);
             }
             catch (Exception ex)
@@ -46,7 +53,25 @@ public sealed class AutomationScheduler(
 
     public static DateTimeOffset MinuteOf(DateTimeOffset t) => new(t.UtcTicks - t.UtcTicks % TimeSpan.TicksPerMinute, TimeSpan.Zero);
 
-    public static ScheduleContext Context(HomeSettings settings)
-        => new(TimeZoneInfo.TryFindSystemTimeZoneById(settings.TimeZone, out var zone) ? zone : TimeZoneInfo.Utc,
-            settings.Latitude, settings.Longitude);
+    private string? _warnedZone;
+
+    public static ScheduleContext Context(HomeSettings settings) => Context(settings, out _);
+
+    /// <summary>The schedule context; an unknown time zone falls back to UTC with <paramref name="zoneValid"/> false.</summary>
+    public static ScheduleContext Context(HomeSettings settings, out bool zoneValid)
+    {
+        zoneValid = IsKnownZone(settings.TimeZone, out var zone);
+        return new(zone, settings.Latitude, settings.Longitude);
+    }
+
+    public static bool IsKnownZone(string? id, out TimeZoneInfo zone)
+    {
+        if (!string.IsNullOrWhiteSpace(id) && TimeZoneInfo.TryFindSystemTimeZoneById(id, out var found))
+        {
+            zone = found;
+            return true;
+        }
+        zone = TimeZoneInfo.Utc;
+        return false;
+    }
 }
