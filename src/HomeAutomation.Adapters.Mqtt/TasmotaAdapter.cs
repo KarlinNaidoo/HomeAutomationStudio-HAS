@@ -134,6 +134,9 @@ public sealed class TasmotaAdapter(IMqttConnection mqtt) : IDeviceAdapter
         await mqtt.SubscribeAsync(cfg.TeleTopic("STATE"), m => OnStateJsonAsync(id, m)).ConfigureAwait(false);
         await mqtt.SubscribeAsync(cfg.TeleTopic("SENSOR"), m => OnSensorJsonAsync(id, m)).ConfigureAwait(false);
         await mqtt.SubscribeAsync(cfg.StatTopic("+"), m => OnStatPowerAsync(id, m)).ConfigureAwait(false);
+        // Tasmota doesn't retain relay state, so ask for it now instead of waiting up to TelePeriod
+        // for tele/STATE (matters after a hub restart). The reply arrives on stat/RESULT.
+        await mqtt.PublishAsync(cfg.CommandTopic("STATE"), "", retain: false).ConfigureAwait(false);
     }
 
     private async Task OnSensorsConfigAsync(MqttMessage msg)

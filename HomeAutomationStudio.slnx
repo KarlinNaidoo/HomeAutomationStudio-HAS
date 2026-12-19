@@ -3,6 +3,7 @@
     <Project Path="src/HomeAutomation.Adapters.Mqtt/HomeAutomation.Adapters.Mqtt.csproj" />
     <Project Path="src/HomeAutomation.Core/HomeAutomation.Core.csproj" />
     <Project Path="src/HomeAutomation.Gateway/HomeAutomation.Gateway.csproj" />
+    <Project Path="src/HomeAutomation.Sandbox/HomeAutomation.Sandbox.csproj" />
     <Project Path="src/HomeAutomation.Simulator.Cli/HomeAutomation.Simulator.Cli.csproj" />
     <Project Path="src/HomeAutomation.Simulator/HomeAutomation.Simulator.csproj" />
   </Folder>

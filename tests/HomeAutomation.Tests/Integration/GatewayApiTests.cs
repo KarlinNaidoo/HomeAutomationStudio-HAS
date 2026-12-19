@@ -51,7 +51,14 @@ public sealed class GatewayApiTests : IAsyncLifetime
     [Fact]
     public async Task Lists_devices_with_capabilities_and_state()
     {
-        var strip = await _http.GetFromJsonAsync<JsonElement>("/api/devices/mqtt:a0b1c2d3e4f5");
+        // Discovery (device listed) can land before availability and the first state message: wait for both.
+        JsonElement strip = default;
+        await Wait.UntilAsync(() =>
+        {
+            strip = _http.GetFromJsonAsync<JsonElement>("/api/devices/mqtt:a0b1c2d3e4f5").GetAwaiter().GetResult();
+            return strip.GetProperty("online").GetBoolean()
+                   && strip.GetProperty("state").TryGetProperty("led_strip:color_rgb", out var c) && c.ValueKind == JsonValueKind.String;
+        }, TimeSpan.FromSeconds(15), "strip online with state");
         Assert.Equal("led-strip", strip.GetProperty("descriptor").GetProperty("name").GetString());
         Assert.True(strip.GetProperty("online").GetBoolean());
         Assert.Equal("#ffffff", strip.GetProperty("state").GetProperty("led_strip:color_rgb").GetString());

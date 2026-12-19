@@ -14,3 +14,4 @@ data/
 .env
 ui/dist/
 src/HomeAutomation.Gateway/wwwroot/
+src/HomeAutomation.Sandbox/wwwroot/
