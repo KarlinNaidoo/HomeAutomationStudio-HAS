@@ -98,6 +98,7 @@ public sealed class SandboxEndToEndTests : IAsyncLifetime
         var strip = Named("Lounge LED Strip");
         await Wait.UntilAsync(() => _hub.Registry.Get(strip.HubId)?.Online == true, Boot);
         strip.Config.SupplyMa = 1000;
+        strip.DesignChanged(); // a direct config edit (the API's UpdateDevice does this itself)
         await _hub.SendAsync(strip.HubId, "led_strip:on_off", true);
         await Wait.UntilAsync(() => strip.SerialTail().Any(l => l.Contains("Brownout detector was triggered")), Boot, "brownout");
         Assert.Equal(1, strip.Brownouts);

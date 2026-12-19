@@ -106,6 +106,8 @@ public static class Snapshot
             currentMa = Math.Round(d.CurrentMa),
             mqttConnected = d.Firmware?.IsConnected == true,
             readings = new Dictionary<string, object?>(d.Readings),
+            readingsStale = d.ReadingsStale,
+            readingsAt = d.ReadingsAt,
             contacts = new Dictionary<string, bool>(d.Contacts),
             hub = d.Hub,
             power = design.Power,

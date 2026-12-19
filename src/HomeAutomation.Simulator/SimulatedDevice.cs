@@ -27,6 +27,12 @@ public abstract class SimulatedDevice : IAsyncDisposable
     /// <summary>Retained discovery topics this firmware publishes; cleared on factory reset.</summary>
     public virtual IEnumerable<string> DiscoveryTopics => [];
 
+    /// <summary>Retained state topics this firmware publishes (cleared when the device is deleted).</summary>
+    public virtual IEnumerable<string> StateTopics => [];
+
+    /// <summary>Every retained topic this firmware leaves on the broker: discovery, state and availability (last-will).</summary>
+    public IEnumerable<string> RetainedTopics => DiscoveryTopics.Concat(StateTopics).Append(LastWill.Topic).Distinct();
+
     protected void Print(string line) => Serial?.Invoke(line);
 
     // Replaced from several threads (connect, power cut, dispose, publishing): always read it once into a local.
@@ -135,16 +141,17 @@ public abstract class SimulatedDevice : IAsyncDisposable
 
     protected abstract Task OnCommandAsync(string topic, string payload);
 
-    protected async Task PublishAsync(string topic, string payload, bool retain = false)
+    protected async Task PublishAsync(string topic, string payload, bool retain = false, CancellationToken ct = default)
     {
         if (_client is not { IsConnected: true }) return;
-        await _publishLock.WaitAsync().ConfigureAwait(false);
+        await _publishLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             var client = _client;
             if (client is not { IsConnected: true }) return;
             Traffic?.Invoke(new MqttTraffic(true, topic, payload, retain));
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(5));
             await client.PublishAsync(new MqttApplicationMessageBuilder()
                 .WithTopic(topic).WithPayload(payload).WithRetainFlag(retain)
                 .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce).Build(), timeout.Token).ConfigureAwait(false);
@@ -157,15 +164,74 @@ public abstract class SimulatedDevice : IAsyncDisposable
     }
 
     /// <summary>Publishes empty retained payloads to remove stale retained topics (e.g. discovery from an older naming scheme).</summary>
-    public async Task ClearRetainedAsync(IEnumerable<string> topics)
+    public async Task ClearRetainedAsync(IEnumerable<string> topics, CancellationToken ct = default)
     {
-        foreach (var t in topics) await PublishAsync(t, "", retain: true).ConfigureAwait(false);
+        foreach (var t in topics.ToList())
+        {
+            ct.ThrowIfCancellationRequested();
+            await PublishAsync(t, "", retain: true, ct).ConfigureAwait(false);
+        }
     }
 
     /// <summary>Factory reset: removes the device's retained discovery so the hub forgets it.</summary>
-    public async Task ClearDiscoveryAsync()
+    public Task ClearDiscoveryAsync(CancellationToken ct = default) => ClearRetainedAsync(DiscoveryTopics, ct);
+
+    /// <summary>Clean shutdown (as before a reboot into new firmware): publishes the 'offline' availability itself, then disconnects normally.</summary>
+    public async Task ShutdownCleanlyAsync(CancellationToken ct = default)
     {
-        foreach (var t in DiscoveryTopics) await PublishAsync(t, "", retain: true).ConfigureAwait(false);
+        var (topic, payload) = LastWill;
+        await PublishAsync(topic, payload, retain: true, ct).ConfigureAwait(false);
+        await DisconnectQuietlyAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Ends the session with a normal DISCONNECT, so the broker does not publish the last-will (used when the device is
+    /// deleted and its availability topic has just been cleared).
+    /// </summary>
+    public async Task DisconnectQuietlyAsync()
+    {
+        var client = Interlocked.Exchange(ref _client, null);
+        if (client is null) return;
+        var locked = await _publishLock.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+        try
+        {
+            if (client.IsConnected)
+            {
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                try { await client.DisconnectAsync(new MqttClientDisconnectOptionsBuilder().WithReason(MqttClientDisconnectOptionsReason.NormalDisconnection).Build(), timeout.Token).ConfigureAwait(false); }
+                catch { /* best effort */ }
+            }
+            Retire(client);
+        }
+        finally
+        {
+            if (locked) _publishLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// Clears retained topics through a short-lived client of its own (a different client id, so it can't kick a session),
+    /// for a device that is not connected itself.
+    /// </summary>
+    public static async Task ClearRetainedWithTemporaryClientAsync(string host, int port, string clientId, IEnumerable<string> topics, CancellationToken ct)
+    {
+        using var client = new MqttClientFactory().CreateMqttClient();
+        await client.ConnectAsync(new MqttClientOptionsBuilder()
+            .WithTcpServer(host, port)
+            .WithClientId(clientId)
+            .WithCleanSession()
+            .WithTimeout(TimeSpan.FromSeconds(5))
+            .Build(), ct).ConfigureAwait(false);
+        try
+        {
+            foreach (var t in topics)
+                await client.PublishAsync(new MqttApplicationMessageBuilder().WithTopic(t).WithPayload("").WithRetainFlag(true)
+                    .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce).Build(), ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            try { await client.DisconnectAsync(new MqttClientDisconnectOptionsBuilder().Build(), CancellationToken.None).ConfigureAwait(false); } catch { }
+        }
     }
 
     /// <summary>Drops the TCP connection without a clean disconnect so the broker fires the last-will.</summary>
@@ -220,4 +286,6 @@ public abstract class SimulatedDevice : IAsyncDisposable
 public sealed record MqttTraffic(bool Outbound, string Topic, string Payload, bool Retain)
 {
     public DateTimeOffset At { get; init; } = DateTimeOffset.UtcNow;
+    /// <summary>The simulated clock when the message was seen (set by the sandbox; null outside it).</summary>
+    public DateTimeOffset? SimAt { get; init; }
 }

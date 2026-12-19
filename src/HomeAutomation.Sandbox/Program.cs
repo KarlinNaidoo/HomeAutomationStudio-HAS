@@ -30,11 +30,30 @@ var corsOrigins = (builder.Configuration["Sandbox:CorsOrigins"] ?? "").Split(','
 if (corsOrigins.Length > 0)
     builder.Services.AddCors(o => o.AddDefaultPolicy(p => p.WithOrigins(corsOrigins).AllowAnyHeader().AllowAnyMethod()));
 
+// Bad request bodies (missing required fields, wrong types) throw so the middleware below can explain them.
+builder.Services.Configure<Microsoft.AspNetCore.Routing.RouteHandlerOptions>(o => o.ThrowOnBadRequest = true);
+
 var app = builder.Build();
+app.Use(async (ctx, next) =>
+{
+    try
+    {
+        await next(ctx);
+    }
+    catch (BadHttpRequestException ex) when (!ctx.Response.HasStarted)
+    {
+        ctx.Response.Clear();
+        ctx.Response.StatusCode = ex.StatusCode;
+        var detail = ex.InnerException is JsonException je ? je.Message : ex.Message;
+        await ctx.Response.WriteAsJsonAsync(new { error = $"Invalid request body: {detail}" });
+    }
+});
 if (corsOrigins.Length > 0) app.UseCors();
 app.UseWebSockets(new WebSocketOptions { KeepAliveInterval = TimeSpan.FromSeconds(20) });
+// index.html must always be revalidated so a deploy can't leave people on an old bundle; Vite's hashed /assets/* never change.
+var staticFiles = new StaticFileOptions { OnPrepareResponse = ctx => StaticCache.Apply(ctx.Context, ctx.File.Name) };
 app.UseDefaultFiles();
-app.UseStaticFiles();
+app.UseStaticFiles(staticFiles);
 
 var json = new JsonSerializerOptions(JsonSerializerDefaults.Web) { DictionaryKeyPolicy = null };
 json.Converters.Add(new System.Text.Json.Serialization.JsonStringEnumConverter());
@@ -56,10 +75,12 @@ api.MapPost("/design/check", (DeviceConfig d, SandboxWorld w) =>
     d.SupplyMa = Math.Clamp(d.SupplyMa, 1, 100_000);
     d.SupplyVolts = double.IsFinite(d.SupplyVolts) ? Math.Clamp(d.SupplyVolts, 1, 400) : 5;
     var plan = Circuit.Plan(d);
+    var power = DeviceDesign.Power(d, plan);
     return Results.Json(new
     {
         issues = DeviceDesign.Validate(d, plan),
-        power = DeviceDesign.Power(d, plan),
+        power,
+        suggestedSupply = power.SuggestedSupply,
         circuit = plan,
         entities = DeviceDesign.Entities(d).Select(e => new { e.ObjectId, e.Key, e.Name, kind = e.Entity.Kind.ToString(), e.Entity.Unit, e.Entity.DeviceClass }),
         config = DeviceDesign.FirmwareConfig(d, w.Config.Network),
@@ -240,7 +261,7 @@ app.Map("/ws", async (HttpContext http, SandboxWorld w, HubProbe p, ILogger<Sand
 });
 
 if (Directory.Exists(Path.Combine(app.Environment.ContentRootPath, "wwwroot")))
-    app.MapFallbackToFile("index.html");
+    app.MapFallbackToFile("index.html", staticFiles);
 
 await app.RunAsync();
 return 0;
@@ -253,3 +274,17 @@ public sealed record SimSettings(double? Speed, bool? Paused, int? People, doubl
 public sealed record RoomPatch(string? Name, int? Signal, double? Insulation, double? WindowLux, int? X, int? Y, int? W, int? H);
 
 public partial class Program;
+
+/// <summary>Cache headers for the UI bundle.</summary>
+public static class StaticCache
+{
+    public static void Apply(HttpContext ctx, string fileName)
+    {
+        var headers = ctx.Response.Headers;
+        // HTML first: a missing /assets/* file falls back to index.html, which must never be cached as immutable.
+        if (fileName.EndsWith(".html", StringComparison.OrdinalIgnoreCase))
+            headers.CacheControl = "no-cache";
+        else if (ctx.Request.Path.StartsWithSegments("/assets", StringComparison.OrdinalIgnoreCase))
+            headers.CacheControl = "public, max-age=31536000, immutable";
+    }
+}

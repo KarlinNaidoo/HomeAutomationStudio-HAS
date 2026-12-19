@@ -1,4 +1,5 @@
 import type { SupplyOption } from '../lib/types'
+import { fmtAmps, supplyKindLabel } from '../lib/format'
 
 const GROUPS: [string, string][] = [['usb', 'USB'], ['psu', 'DC power supply'], ['mains', 'Mains (in-wall module)'], ['battery', 'Battery']]
 
@@ -22,7 +23,7 @@ export function SupplyPicker({ options, value, onChange, label = 'Power supply' 
         const o = options.find((x) => x.id === e.target.value)
         if (o) onChange({ supplyKind: o.kind, supplyVolts: o.volts, supplyMa: o.ma })
       }}>
-        {id === 'custom' && <option value="custom">{value.supplyVolts} V {value.supplyMa / 1000} A ({value.supplyKind})</option>}
+        {id === 'custom' && <option value="custom">{value.supplyVolts} V {fmtAmps(value.supplyMa / 1000)} ({supplyKindLabel(value.supplyKind)})</option>}
         {GROUPS.map(([kind, name]) => (
           <optgroup key={kind} label={name}>
             {options.filter((o) => o.kind === kind).map((o) => <option key={o.id} value={o.id}>{o.label}</option>)}

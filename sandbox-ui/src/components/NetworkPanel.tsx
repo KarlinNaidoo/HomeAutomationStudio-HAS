@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
+import { useNarrow } from '../lib/useNarrow'
 import { api } from '../lib/api'
 import { passwordIsSet, type WorldView } from '../lib/types'
 import type { NetworkUpdate } from '../lib/api'
@@ -20,12 +21,13 @@ export function NetworkPanel({ world, run, onSelectDevice }: { world: WorldView;
   }
   const credsChanged = ssid !== net.ssid || password !== ''
   const deviceByName = (name?: string | null) => world.devices.find((d) => d.config.name === name)
+  const narrow = useNarrow()
 
   return (
     <div className="stack">
-      <div className="panel glass">
+      <Section narrow={narrow} ownHeading title={<>Wi-Fi router <span className={`count ${net.routerOn ? '' : 'off'}`}>{net.routerOn ? 'on' : 'off'}</span></>}>
         <div className="panel-head">
-          <h3>Wi-Fi router</h3>
+          {!narrow && <h3>Wi-Fi router</h3>}
           <Toggle label="Router power" on={net.routerOn} onChange={(v) => put({ routerOn: v })} />
         </div>
         <div className={`router ${net.routerOn ? 'on' : 'off'}`}>
@@ -49,7 +51,7 @@ export function NetworkPanel({ world, run, onSelectDevice }: { world: WorldView;
             <button className="btn small" onClick={() => { put(password ? { ssid, password } : { ssid }); setPassword('') }}>Apply</button>
           </div>
         )}
-      </div>
+      </Section>
 
       <div className="panel glass">
         <h3>Faults</h3>
@@ -61,8 +63,7 @@ export function NetworkPanel({ world, run, onSelectDevice }: { world: WorldView;
         </label>
       </div>
 
-      <div className="panel glass">
-        <h3>DHCP leases <span className="count">{world.leases.length}</span></h3>
+      <Section narrow={narrow} title={<>DHCP leases <span className="count">{world.leases.length}</span></>}>
         <ul className="table-list">
           {world.leases.map((l) => {
             const d = deviceByName(l.device)
@@ -74,10 +75,9 @@ export function NetworkPanel({ world, run, onSelectDevice }: { world: WorldView;
             )
           })}
         </ul>
-      </div>
+      </Section>
 
-      <div className="panel glass">
-        <h3>mDNS <span className="count">{world.mdns.length}</span></h3>
+      <Section narrow={narrow} title={<>mDNS <span className="count">{world.mdns.length}</span></>}>
         <p className="muted small">What a hub browsing <span className="mono">_esphomelib._tcp</span> would see. Tasmota release builds don&apos;t announce.</p>
         <ul className="table-list">
           {world.mdns.map((m) => (
@@ -87,7 +87,7 @@ export function NetworkPanel({ world, run, onSelectDevice }: { world: WorldView;
             </li>
           ))}
         </ul>
-      </div>
+      </Section>
 
       <div className="panel glass">
         <div className="panel-head">
@@ -111,6 +111,18 @@ export function NetworkPanel({ world, run, onSelectDevice }: { world: WorldView;
         )}
       </div>
     </div>
+  )
+}
+
+/** A panel; on narrow screens it collapses into an expandable section so the house comes first. */
+function Section({ narrow, title, ownHeading, children }: { narrow: boolean; title: ReactNode; ownHeading?: boolean; children: ReactNode }) {
+  // Wide: ownHeading panels (the router) draw their heading themselves, next to a control.
+  if (!narrow) return <div className="panel glass">{!ownHeading && <h3>{title}</h3>}{children}</div>
+  return (
+    <details className="panel glass collapsible">
+      <summary><h3>{title}</h3></summary>
+      {children}
+    </details>
   )
 }
 

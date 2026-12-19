@@ -134,7 +134,7 @@ public static class Catalog
             if (g is 0 or 2 or 4 or 12 or 13 or 14 or 15 or 25 or 26 or 27) f |= PinFlags.Adc2;
             if (g is 0 or 2 or 5 or 12 or 15) { f |= PinFlags.Strapping; note = g == 12 ? "strapping pin: held high at boot it selects 1.8 V flash and the board won't boot" : "strapping pin: affects boot mode if pulled at reset"; }
             if (g is 1 or 3) { f |= PinFlags.Uart0; note = "UART0 TX/RX used by the serial log"; }
-            if (g == 2) note = "strapping pin, also the blue on-board LED";
+            if (g == 2) { f |= PinFlags.OnboardLed; note = "strapping pin, also the blue on-board LED"; }
             pins.Add(P(name, f, note));
         }
         return pins;
@@ -155,7 +155,8 @@ public static class Catalog
             if (g is 0 or 3 or 45 or 46) { f |= PinFlags.Strapping; note = "strapping pin"; }
             if (g is 19 or 20) { f |= PinFlags.Usb; note = "native USB D-/D+"; }
             if (g is 43 or 44) { f |= PinFlags.Uart0; note = "UART0 TX/RX"; }
-            if (g == 48) { f |= PinFlags.OnboardLed; note = "on-board WS2812 RGB LED"; }
+            if (g == 48) { f |= PinFlags.OnboardLed; note = "on-board WS2812 RGB LED on DevKitC-1 v1.0 (v1.1 moved it to GPIO38)"; }
+            if (g == 38) { f |= PinFlags.OnboardLed; note = "on-board WS2812 RGB LED on DevKitC-1 v1.1 (v1.0 uses GPIO48)"; }
             pins.Add(P(name, f, note));
         }
         return pins;
@@ -295,7 +296,7 @@ public static class Catalog
                 new() { Key = "temperature", Label = "Temperature", Kind = EntityKind.Sensor, Quantity = Quantity.Temperature, DeviceClass = "temperature", Unit = "°C", Decimals = 2, Min = -40, Max = 125, Accuracy = 0.2, Resolution = 0.01, LagSeconds = 2 },
                 new() { Key = "humidity", Label = "Humidity", Kind = EntityKind.Sensor, Quantity = Quantity.Humidity, DeviceClass = "humidity", Unit = "%", Decimals = 1, Min = 0, Max = 100, Accuracy = 1.8, Resolution = 0.01, LagSeconds = 4 },
             ],
-            Notes = ["Fixed I2C address 0x44.", "Very low self-heating."],
+            Notes = ["I2C address 0x44 (SHT40-AD1B, the usual one) or 0x45 (SHT40-BD1B): check the part marking and set address: in ESPHome.", "Very low self-heating."],
         },
         new()
         {
@@ -307,7 +308,7 @@ public static class Catalog
                 new() { Key = "humidity", Label = "Humidity", Kind = EntityKind.Sensor, Quantity = Quantity.Humidity, DeviceClass = "humidity", Unit = "%", Min = 0, Max = 100, Accuracy = 3, Resolution = 0.01, LagSeconds = 4 },
                 new() { Key = "pressure", Label = "Pressure", Kind = EntityKind.Sensor, Quantity = Quantity.Pressure, DeviceClass = "atmospheric_pressure", Unit = "hPa", Min = 300, Max = 1100, Accuracy = 1, Resolution = 0.0018 },
             ],
-            Notes = ["Address 0x76 (SDO to GND) or 0x77.", "Reads about 1 °C high when the board heats it; mount it away from the ESP."],
+            Notes = ["Address 0x76 (SDO to GND) or 0x77.", "Reads about 1 °C high when the board heats it; mount it away from the ESP.", "Many boards sold as 'BME280' carry a BMP280 (chip id 0x58, no humidity): ESPHome logs the chip id; a BME280 is 0x60."],
         },
         new()
         {
@@ -367,7 +368,7 @@ public static class Catalog
             Id = "soil", Name = "Capacitive soil moisture v1.2", Category = "sensor", Interface = PartInterface.Adc, PinRoles = ["aout"],
             Summary = "Analog soil moisture probe. Needs an ADC pin.", Supply = "3.3-5V", ActiveMa = 5, EsphomePlatform = "adc", MinIntervalSeconds = 0.01,
             Entities = [new() { Key = "moisture", Label = "Soil moisture", Kind = EntityKind.Sensor, Quantity = Quantity.Moisture, DeviceClass = "moisture", Unit = "%", Decimals = 0, Min = 0, Max = 100, Accuracy = 4, Resolution = 1, LagSeconds = 20 }],
-            Notes = ["On an ESP32 use an ADC1 pin: ADC2 can't be read while Wi-Fi is on.", "Raspberry Pis have no ADC; add an ADS1115."],
+            Notes = ["On an ESP32 use an ADC1 pin: ADC2 can't be read while Wi-Fi is on.", "Raspberry Pis have no ADC; add an ADS1115.", "Some v1.2 probes use an NE555 instead of a TLC555: they need 5 V, and on a D1 mini their output must stay below 3.2 V at A0 (check it with a multimeter, in water)."],
         },
         new()
         {
@@ -385,7 +386,7 @@ public static class Catalog
             EsphomePlatform = "esp32_rmt_led_strip",
             DefaultOptions = new Dictionary<string, double> { ["leds"] = 300, ["perMeter"] = 60, ["dataWireM"] = 0.3, ["feedWireM"] = 1, ["feeds"] = 0, ["ohmPerM"] = 0.14 },
             Entities = [new() { Key = "light", Label = "", Kind = EntityKind.Light }],
-            Notes = ["About 25 mA per pixel at 12 V: 18 W per metre at 60 LEDs/m (1.5 A/m).", "Needs a 12 V supply; the ESP needs a buck converter down to 5 V.", "The backup data line (BI) keeps the rest of the strip working if one pixel dies.", "Data is still 5 V logic: use a 74AHCT125 from a 3.3 V ESP."],
+            Notes = ["About 25 mA per pixel at 12 V: 18 W per metre at 60 LEDs/m (1.5 A/m).", "Needs a 12 V supply; the ESP needs a buck converter down to 5 V.", "The backup data line (BI) keeps the rest of the strip working if one pixel dies; tie the first pixel's BI to GND.", "Data is still 5 V logic: use a 74AHCT125 from a 3.3 V ESP.", "On an ESP8266 use the neopixelbus WS2813 variant (same timing)."],
         },
         new()
         {
@@ -393,7 +394,7 @@ public static class Catalog
             Summary = "Switches a mains load (lamp, small pump). Contacts rated 10 A resistive: keep heaters under 5 A and motors or LED drivers under 2.5 A.", Supply = "5V", ActiveMa = 72, EsphomePlatform = "gpio",
             DefaultOptions = new Dictionary<string, double> { ["loadWatts"] = 60, ["ratingA"] = 10 },
             Entities = [new() { Key = "relay", Label = "", Kind = EntityKind.Switch }],
-            Notes = ["The coil draws about 70 mA from 5 V while on.", "Most modules are active-low: set inverted: true.", "A 5 V module may not switch reliably from 3.3 V GPIO: use a 3.3 V-trigger module, power the opto from 3.3 V (JD-VCC jumper off), or drive it through an NPN/logic MOSFET with a 1N4148 flyback diode."],
+            Notes = ["The coil draws about 70 mA from 5 V while on.", "Most modules are active-low: set inverted: true.", "An active-low opto module with VCC on 5 V won't release from a 3.3 V GPIO (3.3 V high still leaves ~1.7 V across the opto LED): remove the JD-VCC jumper, VCC to 3.3 V, JD-VCC to 5 V; or use a 3.3 V-trigger module, or an NPN/logic MOSFET with a 1N4148 flyback diode."],
         },
         new()
         {
@@ -406,7 +407,7 @@ public static class Catalog
                 new() { Key = "current", Label = "Current", Kind = EntityKind.Sensor, Quantity = Quantity.Current, DeviceClass = "current", Unit = "A", Decimals = 2, Min = 0, Max = 16, Accuracy = 1, RelativeAccuracy = true, Resolution = 0.01 },
                 new() { Key = "energy", Label = "Energy", Kind = EntityKind.Sensor, Quantity = Quantity.Energy, DeviceClass = "energy", Unit = "kWh", Decimals = 3, Min = 0, Resolution = 0.001 },
             ],
-            Notes = ["Reads the relay on the same device.", "SA mains: 230 V nominal, +/-10% (207 to 253 V)."],
+            Notes = ["Reads the relay on the same device.", "SA mains: 230 V nominal, +/-10% (207 to 253 V).", "Non-isolated: the ESP and all its pins sit at mains potential. Never connect USB or serial while it is on mains; flash it unplugged.", "CF/CF1 are 5 V outputs: divide them (10 k / 20 k) for a 3.3 V ESP."],
         },
         new()
         {

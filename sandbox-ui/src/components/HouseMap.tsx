@@ -1,4 +1,6 @@
+import { useState } from 'react'
 import { api } from '../lib/api'
+import { PromptDialog } from './PromptDialog'
 import type { DeviceView, WorldView } from '../lib/types'
 import { STAGE_LABEL, deviceIcon, stageTone } from '../lib/format'
 
@@ -13,10 +15,9 @@ export function HouseMap({ world, selectedDevice, selectedRoom, onSelectDevice, 
   const cols = Math.max(12, ...world.rooms.map((r) => r.config.x + r.config.w))
   const rows = Math.max(8, ...world.rooms.map((r) => r.config.y + r.config.h))
   const night = world.daylight <= 0
+  const [asking, setAsking] = useState(false)
 
-  const addRoom = () => {
-    const name = prompt('Room name')
-    if (!name) return
+  const addRoom = (name: string) => {
     const used = new Set(world.rooms.flatMap((r) => cells(r.config.x, r.config.y, r.config.w, r.config.h)))
     let spot = { x: 0, y: rows }
     outer: for (let y = 0; y <= rows; y++) for (let x = 0; x <= cols - 3; x++) {
@@ -30,7 +31,7 @@ export function HouseMap({ world, selectedDevice, selectedRoom, onSelectDevice, 
       <div className="panel-head">
         <h3>House</h3>
         <span className="muted small">Click a room for its climate, a chip for its device.</span>
-        <button className="btn small ghost" onClick={addRoom}>＋ Room</button>
+        <button className="btn small ghost" onClick={() => setAsking(true)}>＋ Room</button>
       </div>
       <div className="floorplan" style={{ gridTemplateColumns: `repeat(${cols}, 1fr)`, gridTemplateRows: `repeat(${rows}, minmax(54px, auto))` }}>
         {world.rooms.map((r) => {
@@ -70,6 +71,10 @@ export function HouseMap({ world, selectedDevice, selectedRoom, onSelectDevice, 
           )
         })}
       </div>
+      {asking && (
+        <PromptDialog title="Add a room" label="Room name" placeholder="e.g. Study" confirmLabel="Add room"
+          onCancel={() => setAsking(false)} onConfirm={(name) => { setAsking(false); addRoom(name) }} />
+      )}
     </div>
   )
 }

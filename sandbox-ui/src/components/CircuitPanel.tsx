@@ -1,6 +1,7 @@
 import { Suspense, lazy, useState } from 'react'
 import type { BoardSpec, Catalog, CircuitPlan, DeviceConfig, DeviceView, StripPlan } from '../lib/types'
-import { fmtA, railColor, stripProfile, stripState } from '../lib/circuit'
+import { railColor, stripProfile, stripState } from '../lib/circuit'
+import { fmtAmps as fmtA } from '../lib/format'
 import { Schematic } from './Schematic'
 
 const Build3D = lazy(() => import('./Build3D'))
@@ -77,8 +78,9 @@ function StripCard({ s, device, liveEnd }: { s: StripPlan; device?: DeviceView; 
         <strong>{s.name}</strong>
         <span className="muted small">{s.chip} · {s.leds} LEDs · {s.lengthM} m · {s.volts} V</span>
       </div>
+      {s.workable === false && <p className="hint bad small">This strip can&apos;t work as wired: the voltage collapses before the far end. Add power feeds, use thicker feed wire or a higher-voltage strip.</p>}
       <dl className="facts small">
-        <div><dt>Full white</dt><dd>{s.peakA} A ({Math.round(s.peakA * s.volts)} W)</dd></div>
+        <div><dt>Full white</dt><dd>{fmtA(s.peakA)} ({Math.round(s.peakA * s.volts)} W)</dd></div>
         <div><dt>Fed from one end</dt><dd className={s.dropUnfedV > s.volts - s.minVolts ? 'bad-text' : ''}>far end at {(s.volts - s.dropUnfedV).toFixed(2)} V</dd></div>
         <div><dt>Power feeds</dt><dd>{s.feeds}{s.feeds !== s.recommendedFeeds ? ` (recommended ${s.recommendedFeeds})` : ''} at {s.feedAtM.map((m) => `${m} m`).join(', ')}</dd></div>
         <div><dt>Feed wire</dt><dd>{s.feedWire}, {s.fuse} fuse each</dd></div>
@@ -158,7 +160,7 @@ function Bom({ plan }: { plan: CircuitPlan }) {
               <td className="mono small">{b.ref}</td>
               <td className="mono">{b.qty}</td>
               <td><strong>{b.name}</strong><span className="muted small block">{b.spec}</span></td>
-              <td className="small">{b.added && <span className="tag">added by planner</span>} {b.why}</td>
+              <td className="small">{b.category === 'option' ? <span className="tag">alternative</span> : b.added && <span className="tag">added by planner</span>} {b.why}</td>
             </tr>
           ))}
         </tbody>

@@ -69,6 +69,10 @@ export interface DeviceView {
   power: PowerBudget
   circuit?: CircuitLive | null
   issues: DesignIssue[]
+  /** Newer sandboxes: true while the device is not online; readings then hold the last values it sent. */
+  readingsStale?: boolean | null
+  /** Real time of the last reading update. */
+  readingsAt?: string | null
 }
 
 export interface RoomConfig {
@@ -134,7 +138,17 @@ export interface WorldView {
 
 export interface MqttPacket { outbound: boolean; topic: string; payload: string; retain: boolean; at: string }
 
-export interface FeedEntry { seq: number; kind: 'serial' | 'mqtt'; deviceId: string; line?: string | null; packet?: MqttPacket | null }
+export interface FeedEntry {
+  seq: number
+  kind: 'serial' | 'mqtt'
+  deviceId: string
+  line?: string | null
+  packet?: MqttPacket | null
+  /** Real UTC time (newer sandboxes). */
+  at?: string | null
+  /** House-clock time with offset, same clock as WorldView.simTime (newer sandboxes). */
+  simAt?: string | null
+}
 
 export interface PinInfo { name: string; flags: string; note?: string | null }
 
@@ -216,12 +230,14 @@ export interface StripPlan {
   brightnessCapPct?: number | null
   data: string
   dataFix: string
+  /** False when the strip can't physically work as wired (endVolts is then clamped at 0). Newer sandboxes. */
+  workable?: boolean | null
   /** Strip copper resistance per metre (both rails), default 0.14. */
   ohmPerM?: number
 }
 
 export interface SchematicPin { name: string; net: string; kind: 'power' | 'gnd' | 'signal' | 'out' }
-export interface SchematicBlock { ref: string; title: string; subtitle: string; kind: string; column: number; pins: SchematicPin[]; part?: string | null }
+export interface SchematicBlock { ref: string; title: string; subtitle: string; kind: string; column: number; pins: SchematicPin[]; part?: string | null; /** The part's id on the device (newer sandboxes). */ partId?: string | null }
 export interface SchematicLink {
   fromRef: string
   fromPin: string
@@ -250,7 +266,7 @@ export interface DesignCheck {
   issues: DesignIssue[]
   power: PowerBudget
   circuit: CircuitPlan
-  entities: { objectId: string; name: string; kind: string; unit?: string | null }[]
+  entities: { objectId: string; name: string; kind: string; unit?: string | null; key?: string | null; deviceClass?: string | null }[]
   config: string
 }
 

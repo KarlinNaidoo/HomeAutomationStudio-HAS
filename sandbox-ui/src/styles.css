@@ -457,3 +457,22 @@ select option { background: #121a2b; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+/* Round 2: stale readings, collapsible panels, mobile order. */
+.readings.stale td.mono { opacity: 0.6; }
+.tab { white-space: nowrap; }
+.tabs { overflow-x: auto; scrollbar-width: none; }
+details.collapsible > summary { list-style: none; cursor: pointer; display: flex; align-items: center; justify-content: space-between; }
+details.collapsible > summary::-webkit-details-marker { display: none; }
+details.collapsible > summary::after { content: '▾'; color: var(--text-3); transition: transform 0.15s; }
+details.collapsible:not([open]) > summary::after { transform: rotate(-90deg); }
+details.collapsible > summary h3 { margin: 0; }
+details.collapsible[open] > summary { margin-bottom: 10px; }
+.count.off { color: var(--bad, #ff6b6b); }
+@media (max-width: 1100px) {
+  .col-center { order: 0; }
+  .col-right { order: 1; }
+  .col-left { order: 2; }
+  .schematic-canvas { min-height: 60vh; max-height: 80vh; }
+  .build3d-stage { height: 60vh; }
+}

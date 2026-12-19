@@ -1,6 +1,8 @@
 import { useState } from 'react'
 import { api } from '../lib/api'
 import { ConfirmDialog } from './ConfirmDialog'
+import { PromptDialog } from './PromptDialog'
+import { hubRoomFor } from '../lib/rooms'
 import type { RoomView, WorldView } from '../lib/types'
 import { STAGE_LABEL, deviceIcon, stageTone } from '../lib/format'
 import { LineChart } from './LineChart'
@@ -14,6 +16,8 @@ export function RoomInspector({ room: r, world, run, onSelectDevice, onAddDevice
   onClose: () => void
 }) {
   const [askRemove, setAskRemove] = useState(false)
+  const [askRename, setAskRename] = useState(false)
+  const hubRoom = hubRoomFor(r.config)
   const devices = world.devices.filter((d) => d.config.roomId === r.config.id)
   const patch = (p: Partial<typeof r.config>) => run(api.updateRoom(r.config.id, p))
   return (
@@ -22,6 +26,7 @@ export function RoomInspector({ room: r, world, run, onSelectDevice, onAddDevice
         <div>
           <div className="eyebrow">{r.config.outdoor ? 'Outdoor area' : 'Room'}</div>
           <h2>{r.config.name}</h2>
+          {hubRoom && hubRoom.name.toLowerCase() !== r.config.name.toLowerCase() && <p className="muted small">The hub&apos;s matching room is <strong>{hubRoom.name}</strong>.</p>}
           <div className="meta">
             <span className="pill">{r.occupants.length ? `${r.occupants.join(', ')} here` : 'Empty'}</span>
             {r.motion && <span className="pill tone-warn">Movement</span>}
@@ -72,9 +77,13 @@ export function RoomInspector({ room: r, world, run, onSelectDevice, onAddDevice
         <input type="range" min={0} max={r.config.outdoor ? 100000 : 2000} step={10} value={r.config.windowLux} onChange={(e) => patch({ windowLux: +e.target.value })} />
       </label>
       <div className="row">
-        <button className="btn small ghost" onClick={() => { const n = prompt('Rename room', r.config.name); if (n) patch({ name: n }) }}>Rename</button>
+        <button className="btn small ghost" onClick={() => setAskRename(true)}>Rename</button>
         <button className="btn small ghost danger" onClick={() => setAskRemove(true)}>Remove room</button>
       </div>
+      {askRename && (
+        <PromptDialog title="Rename room" label="Room name" initial={r.config.name} confirmLabel="Rename"
+          onCancel={() => setAskRename(false)} onConfirm={(n) => { setAskRename(false); if (n !== r.config.name) patch({ name: n }) }} />
+      )}
       {askRemove && (
         <ConfirmDialog title={`Remove ${r.config.name}?`} confirmLabel="Remove room" danger
           onCancel={() => setAskRemove(false)} onConfirm={() => { setAskRemove(false); run(api.removeRoom(r.config.id)); onClose() }}>

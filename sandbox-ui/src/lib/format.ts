@@ -72,3 +72,67 @@ export function ago(iso?: string | null) {
   if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`
   return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`
 }
+
+/** One way to show a current everywhere: 3.82 A below 10 A, 12.5 A above, 85 mA below 0.1 A. */
+export function fmtAmps(a: number) {
+  if (!Number.isFinite(a)) return '—'
+  if (Math.abs(a) < 0.1) return `${Math.round(a * 1000)} mA`
+  return `${a.toFixed(Math.abs(a) < 10 ? 2 : 1)} A`
+}
+
+/** Human name for a supply kind as stored on a device ("usb" → "USB"). */
+export function supplyKindLabel(kind?: string | null) {
+  switch (kind) {
+    case 'usb': return 'USB'
+    case 'psu': return 'PSU'
+    case 'mains': return 'mains module'
+    case 'battery': return 'battery'
+    default: return 'supply'
+  }
+}
+
+/** House-clock time with seconds (HH:MM:SS) from a sim-time ISO string with its offset. */
+export function fmtSimClock(iso: string) {
+  const m = /T(\d{2}):(\d{2})(?::(\d{2}))?/.exec(iso)
+  return m ? `${m[1]}:${m[2]}:${m[3] ?? '00'}` : iso
+}
+
+/** What the hub will see, in words: "Door contact (open/closed)" rather than "BINARY". */
+export function entityKindLabel(kind: string, hint = '') {
+  const k = kind.toLowerCase()
+  const id = hint.toLowerCase()
+  if (k === 'binary') {
+    if (/window/.test(id)) return 'Window contact (open/closed)'
+    if (/contact|door|window|reed/.test(id)) return 'Door contact (open/closed)'
+    if (/motion|pir/.test(id)) return 'Motion (detected/clear)'
+    if (/presence|occupan/.test(id)) return 'Presence (home/away)'
+    if (/button/.test(id)) return 'Button (pressed/released)'
+    return 'On/off sensor'
+  }
+  if (k === 'sensor') return 'Reading'
+  if (k === 'light') return 'Light (on/off, brightness, colour)'
+  if (k === 'switch') return 'Switch (on/off)'
+  return kind[0]?.toUpperCase() + kind.slice(1).toLowerCase()
+}
+
+/** Labels for every part option key in the catalog; unknown keys get a readable fallback. */
+export const OPTION_LABEL: Record<string, string> = {
+  leds: 'LEDs',
+  perMeter: 'LEDs per metre',
+  dataWireM: 'Data cable (m)',
+  feedWireM: 'PSU to strip (m)',
+  feeds: 'Power feeds (0 = auto)',
+  ohmPerM: 'Strip resistance (Ω/m, loop)',
+  ratingA: 'Relay rating (A)',
+  holdSeconds: 'Hold (s)',
+  water: 'On geyser pipe (1/0)',
+  loadWatts: 'Load (W)',
+  interval: 'Interval (s)',
+  lampLux: 'Lamp (lx)',
+}
+
+export function optionLabel(key: string) {
+  if (OPTION_LABEL[key]) return OPTION_LABEL[key]
+  const words = key.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/[_-]+/g, ' ').toLowerCase()
+  return words[0].toUpperCase() + words.slice(1)
+}

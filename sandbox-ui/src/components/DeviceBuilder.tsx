@@ -1,7 +1,9 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../lib/api'
 import type { BoardSpec, Catalog, DesignCheck, DeviceConfig, DeviceView, PartConfig, PartSpec, WorldView } from '../lib/types'
-import { autoPins, has, newPartIdentity, powerProblems, repinForBoard, suggestSupply } from '../lib/builder'
+import { autoPins, has, newPartIdentity, powerProblems, repinForBoard, slug, suggestSupply } from '../lib/builder'
+import { entityKindLabel, optionLabel } from '../lib/format'
+import { roomOptionLabel } from '../lib/rooms'
 import { ConfirmDialog } from './ConfirmDialog'
 import { Issues } from './DeviceInspector'
 import { CircuitPanel, DESIGN_TABS, type DesignTab } from './CircuitPanel'
@@ -38,6 +40,21 @@ export function DeviceBuilder({ catalog, world, device, roomId, onClose, onSaved
   const [picker, setPicker] = useState(false)
   const [boardPicked, setBoardPicked] = useState(false)
   const [confirmPower, setConfirmPower] = useState(false)
+  const [confirmDiscard, setConfirmDiscard] = useState(false)
+
+  // Unsaved changes: anything the user edited since the builder opened.
+  const snapshot = JSON.stringify([boardId, name, room, firmware, supply, parts, fresh])
+  const initial = useRef(snapshot)
+  const dirty = snapshot !== initial.current
+  const requestClose = () => { if (dirty) setConfirmDiscard(true); else onClose() }
+  const closeRef = useRef(requestClose)
+  closeRef.current = requestClose
+  useEffect(() => {
+    // ConfirmDialog listens in the capture phase and stops Escape, so this only fires with no dialog on top.
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') closeRef.current() }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
 
   useEffect(() => { if (!board.firmwares.includes(firmware)) setFirmware(board.firmwares[0]) }, [board, firmware])
 
@@ -90,11 +107,11 @@ export function DeviceBuilder({ catalog, world, device, roomId, onClose, onSaved
   const groupOf = (b: BoardSpec) => (b.isProduct ? groups[2] : b.family === 'rpi' ? groups[1] : groups[0])
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div className="modal-backdrop" onClick={requestClose}>
       <div className="modal glass" role="dialog" aria-label={editing ? 'Rewire device' : 'Build a device'} onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <h2>{editing ? `Rewire ${device!.config.name}` : 'Build a device'}</h2>
-          <button className="btn icon ghost" onClick={onClose} aria-label="Close">✕</button>
+          <button className="btn icon ghost" onClick={requestClose} aria-label="Close">✕</button>
         </div>
         <div className={`builder ${tab !== 'checks' && tab !== 'yaml' ? 'wide' : ''}`}>
           <section className="builder-boards">
@@ -123,7 +140,7 @@ export function DeviceBuilder({ catalog, world, device, roomId, onClose, onSaved
             <div className="row wrap">
               <label className="field grow"><span>Name</span><input value={name} placeholder="e.g. Study Climate" onChange={(e) => setName(e.target.value)} /></label>
               <label className="field"><span>Room</span>
-                <select value={room} onChange={(e) => setRoom(e.target.value)}>{world.rooms.map((r) => <option key={r.config.id} value={r.config.id}>{r.config.name}</option>)}</select>
+                <select value={room} onChange={(e) => setRoom(e.target.value)}>{world.rooms.map((r) => <option key={r.config.id} value={r.config.id}>{roomOptionLabel(r.config)}</option>)}</select>
               </label>
               <label className="field"><span>Firmware</span>
                 <select value={firmware} onChange={(e) => setFirmware(e.target.value)}>
@@ -193,7 +210,7 @@ export function DeviceBuilder({ catalog, world, device, roomId, onClose, onSaved
                           </label>
                         ))}
                         {Object.keys(spec.defaultOptions).concat(spec.interface === 'Relay' ? ['loadWatts'] : []).filter((k, n, a) => a.indexOf(k) === n).map((k) => (
-                          <label key={k} className="field opt"><span>{OPTION_LABEL[k] ?? k}</span>
+                          <label key={k} className="field opt"><span>{optionLabel(k)}</span>
                             <input type="number" value={p.options[k] ?? spec.defaultOptions[k] ?? 0} onChange={(e) => update(i, { options: { ...p.options, [k]: +e.target.value } })} />
                           </label>
                         ))}
@@ -226,13 +243,13 @@ export function DeviceBuilder({ catalog, world, device, roomId, onClose, onSaved
                   <p className="small">{check.power.summary}</p>
                 </div>
                 {suggested && (
-                  <p className="hint warn small"><span>The supply is too small for this design. Suggested: <strong>{suggested.label}</strong>.</span>
+                  <p className="hint warn small"><span>{suggested.reason ?? (suggested.volts > supply.supplyVolts + 0.2 ? `This design needs a ${suggested.volts} V supply.` : 'The supply is too small for this design.')} Suggested: <strong>{suggested.label}</strong>{suggested.converters?.length ? `, plus ${suggested.converters.join(', ')}` : ''}.</span>
                     <button className="btn small" onClick={useSuggested}>Use suggested supply</button></p>
                 )}
                 {!board.isProduct && <NeedList check={check} />}
                 <h4>The hub will see</h4>
                 <ul className="entity-list">
-                  {check.entities.map((e) => <li key={e.objectId}><span className="tag">{e.kind}</span> {e.name}{e.unit ? ` (${e.unit})` : ''}</li>)}
+                  {check.entities.map((e) => <li key={e.objectId}><span className="tag">{entityKindLabel(e.kind, entityHint(e, parts, catalog))}</span> {e.name}{e.unit ? ` (${e.unit})` : ''}</li>)}
                   {board.isProduct && <li className="muted small">Tasmota relays{board.id === 'sonoff-pow' ? ' and energy readings' : ''}</li>}
                 </ul>
               </>
@@ -247,10 +264,22 @@ export function DeviceBuilder({ catalog, world, device, roomId, onClose, onSaved
           {error && <span className="hint bad">{error}</span>}
           {!error && errors === 0 && <span />}
           {!error && errors > 0 && <span className="muted small">{errors} wiring error{errors > 1 ? 's' : ''}: the board will log them at boot, like real firmware.</span>}
-          <button className="btn ghost" onClick={onClose}>Cancel</button>
+          <button className="btn ghost" onClick={requestClose}>Cancel</button>
           <button className="btn primary" disabled={saving || !name.trim() || !room} onClick={flash}>{editing ? 'Flash & reboot' : 'Flash & power on'}</button>
         </div>
       </div>
+      {confirmDiscard && (
+        <ConfirmDialog
+          title={editing ? 'Discard your rewiring?' : 'Discard this device?'}
+          confirmLabel="Discard changes"
+          cancelLabel={editing ? 'Keep rewiring' : 'Keep building'}
+          danger
+          onCancel={() => setConfirmDiscard(false)}
+          onConfirm={() => { setConfirmDiscard(false); onClose() }}
+        >
+          <p className="muted">{editing ? `Your changes to ${device!.config.name} haven't been flashed. The board keeps its current wiring.` : 'Nothing has been flashed yet; the parts you added will be lost.'}</p>
+        </ConfirmDialog>
+      )}
       {confirmPower && (
         <ConfirmDialog
           title="Power problem: flash anyway?"
@@ -260,9 +289,8 @@ export function DeviceBuilder({ catalog, world, device, roomId, onClose, onSaved
           onConfirm={() => { setConfirmPower(false); save() }}
           extra={suggested ? <button className="btn" onClick={() => { useSuggested(); setConfirmPower(false) }}>Use suggested supply</button> : undefined}
         >
-          <p className="muted">The checks found a power problem. A real board wired like this browns out or won&apos;t start:</p>
-          <ul className="issues">{power.map((m) => <li key={m} className="error"><span className="issue-tag">power</span>{m}</li>)}</ul>
-          {suggested && <p className="small">Suggested supply: <strong>{suggested.label}</strong></p>}
+          <p>{power[0]?.replace(/\.?$/, '')}, so a real board wired like this browns out or won&apos;t start.{power.length > 1 ? ` (${power.length - 1} more in Checks.)` : ''}</p>
+          {suggested && <p className="small">Suggested supply: <strong>{suggested.label}</strong>{suggested.converters?.length ? `, plus ${suggested.converters.join(', ')}` : ''}.</p>}
         </ConfirmDialog>
       )}
     </div>
@@ -271,7 +299,7 @@ export function DeviceBuilder({ catalog, world, device, roomId, onClose, onSaved
 
 /** What the planner says you need to buy on top of the board and parts. */
 function NeedList({ check }: { check: DesignCheck }) {
-  const added = check.circuit.bom.filter((b) => b.added && b.qty > 0 && b.category !== 'wiring')
+  const added = check.circuit.bom.filter((b) => b.added && b.qty > 0 && b.category !== 'wiring' && b.category !== 'option')
   if (added.length === 0) return null
   return (
     <div className="need-list">
@@ -283,15 +311,8 @@ function NeedList({ check }: { check: DesignCheck }) {
   )
 }
 
-const OPTION_LABEL: Record<string, string> = {
-  leds: 'LEDs',
-  perMeter: 'LEDs per metre',
-  dataWireM: 'Data cable (m)',
-  feedWireM: 'PSU to strip (m)',
-  feeds: 'Power feeds (0 = auto)',
-  holdSeconds: 'Hold (s)',
-  water: 'On geyser pipe (1/0)',
-  loadWatts: 'Load (W)',
-  interval: 'Interval (s)',
-  lampLux: 'Lamp (lx)',
+/** Text that tells entityKindLabel what an entity is: its device class, ids and the part it comes from. */
+function entityHint(e: DesignCheck['entities'][number], parts: PartConfig[], catalog: Catalog) {
+  const owner = parts.find((p) => slug(p.name) === e.objectId || e.objectId.startsWith(`${slug(p.name)}_`) || p.name === e.name)
+  return [e.deviceClass, e.key, e.objectId, e.name, owner?.part].filter(Boolean).join(' ') + (owner && catalog.parts.find((x) => x.id === owner.part)?.id === 'reed' ? ' contact' : '')
 }

@@ -4,7 +4,7 @@ import { passwordIsSet, readablePassword, type Catalog, type CircuitPlan, type D
 import { CircuitPanel, DESIGN_TABS, type DesignTab } from './CircuitPanel'
 import { SupplyPicker } from './SupplyPicker'
 import { ConfirmDialog } from './ConfirmDialog'
-import { STAGE_LABEL, ago, fmtValue, signalBars, stageTone } from '../lib/format'
+import { STAGE_LABEL, ago, fmtAmps, fmtValue, signalBars, stageTone } from '../lib/format'
 import { Pipeline } from './Pipeline'
 import { SerialMonitor } from './SerialMonitor'
 import { LineChart, pushHistory } from './LineChart'
@@ -73,7 +73,7 @@ export function DeviceInspector({ device: d, world, catalog, serial, version, ru
       {ask === 'remove' && (
         <ConfirmDialog title={`Remove ${d.config.name}?`} confirmLabel="Remove device" danger
           onCancel={() => setAsk(null)} onConfirm={() => { setAsk(null); run(api.removeDevice(d.id)); onClose() }}>
-          <p className="muted">The device is unplugged and taken out of the house. The hub keeps its history until you delete it there.</p>
+          <p className="muted">The device is unplugged and taken out of the house. The hub removes it too, and doesn&apos;t keep its history.</p>
         </ConfirmDialog>
       )}
 
@@ -165,14 +165,20 @@ function LiveData({ d }: { d: DeviceView }) {
     return undefined
   }
   const rows = Object.entries(d.readings)
+  const stale = readingsStale(d)
   if (rows.length === 0) return <p className="muted small pad">No readings yet. The device publishes once it is online.</p>
   return (
     <div className="live">
       {key && hist.current.get(key) && (
         <LineChart values={hist.current.get(key)!} unit="" label={key.replace(/_/g, ' ')} stepMinutes={5 / 60} sim={false} decimals={2} />
       )}
-      <table className="readings">
-        <thead><tr><th>Entity</th><th>Device sent</th><th>Hub has</th></tr></thead>
+      {stale && (
+        <p className="hint warn small" role="status">
+          {d.stage === 'Off' ? 'Unplugged' : STAGE_LABEL[d.stage]}: these are the last values it sent{d.readingsAt ? ` ${ago(d.readingsAt)} ago` : ''}, not live readings.
+        </p>
+      )}
+      <table className={`readings ${stale ? 'stale' : ''}`}>
+        <thead><tr><th>Entity</th><th>{stale ? 'Last sent' : 'Device sent'}</th><th>Hub has</th></tr></thead>
         <tbody>
           {rows.map(([k, v]) => {
             const hv = hubValue(k)
@@ -180,7 +186,7 @@ function LiveData({ d }: { d: DeviceView }) {
             return (
               <tr key={k} className={typeof v === 'number' ? `clickable ${key === k ? 'sel' : ''}` : ''} onClick={() => typeof v === 'number' && setChartKey(k)}>
                 <td className="mono small">{k}</td>
-                <td className="mono">{fmtValue(v)}</td>
+                <td className={`mono ${stale ? 'muted' : ''}`} title={stale ? 'Stale: the device is not online' : undefined}>{stale && d.stage === 'Off' ? '—' : fmtValue(v)}</td>
                 <td className={`mono ${hv === undefined ? 'muted' : match ? 'ok-text' : ''}`}>{hv === undefined ? '—' : fmtValue(hv)}</td>
               </tr>
             )
@@ -190,6 +196,11 @@ function LiveData({ d }: { d: DeviceView }) {
       <p className="muted small">Readings include each part&apos;s datasheet accuracy, resolution, lag and noise. {d.onlineSince && `Online for ${ago(d.onlineSince)}.`}</p>
     </div>
   )
+}
+
+/** Whether the readings are old: the server's marker when it sends one, else "not online". */
+export function readingsStale(d: DeviceView) {
+  return d.readingsStale ?? d.stage !== 'Online'
 }
 
 /** The device's power plan, schematic, 3D build and parts list, refreshed when it is rewired. */
@@ -245,7 +256,7 @@ function Wiring({ d, world, catalog, run }: { d: DeviceView; world: WorldView; c
           <span className="peak" style={{ width: `${pct}%` }} />
           <span className="now" style={{ width: `${now}%` }} />
         </div>
-        <p className="small">{d.power.summary} Drawing {(d.currentMa / 1000).toFixed(2)} A now.</p>
+        <p className="small">{d.power.summary} Drawing {fmtAmps(d.currentMa / 1000)} now.</p>
         {catalog && !d.config.board.startsWith('sonoff') && (
           <SupplyPicker options={catalog.supplies} value={d.config} onChange={(s) => run(api.updateDevice(d.id, s))} />
         )}

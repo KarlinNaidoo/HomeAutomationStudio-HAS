@@ -10,7 +10,13 @@ namespace HomeAutomation.Sandbox.World;
 public sealed record MdnsRecord(string DeviceId, string Host, string Ip, IReadOnlyList<string> Services, DateTimeOffset Since);
 
 /// <summary>One entry in the live feed (serial line or MQTT packet), numbered so each UI client can follow it.</summary>
-public sealed record FeedEntry(long Seq, string Kind, string DeviceId, string? Line, MqttTraffic? Packet);
+public sealed record FeedEntry(long Seq, string Kind, string DeviceId, string? Line, MqttTraffic? Packet)
+{
+    /// <summary>Real time (UTC) the line or packet was seen.</summary>
+    public DateTimeOffset At { get; init; } = DateTimeOffset.UtcNow;
+    /// <summary>The simulated clock at that moment (the same clock as the world's simTime).</summary>
+    public DateTimeOffset SimAt { get; init; }
+}
 
 /// <summary>Request body for adding or changing a device.</summary>
 public sealed class DeviceDraft
@@ -51,6 +57,11 @@ public sealed partial class SandboxWorld : IHostedService, IAsyncDisposable
     private CancellationTokenSource? _cts;
     private Task? _loop;
     private volatile bool _dirty;
+    // Set when world.json exists but couldn't be read (or moved aside): saving would overwrite the person's file.
+    private volatile bool _saveDisabled;
+    private int _saveFailures;
+    private DateTimeOffset _nextSaveAt = DateTimeOffset.MinValue;
+    private long _simTicks;
 
     public static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web) { WriteIndented = true };
 
@@ -62,7 +73,7 @@ public sealed partial class SandboxWorld : IHostedService, IAsyncDisposable
     {
         ["leds"] = (1, 2000), ["perMeter"] = (1, 200), ["feeds"] = (0, 64), ["dataWireM"] = (0, 100), ["feedWireM"] = (0.1, 50),
         ["ohmPerM"] = (0.01, 2), ["loadWatts"] = (0, 10000), ["ratingA"] = (0.1, 100), ["lampLux"] = (0, 100000),
-        ["holdSeconds"] = (0, 3600), ["interval"] = (1, 86400), ["water"] = (0, 1),
+        ["holdSeconds"] = (0, 3600), ["interval"] = (1, 86400), ["water"] = (0, 1), ["viaContactor"] = (0, 1),
     };
 
     public SandboxWorld(IOptions<SandboxOptions> options, ILogger<SandboxWorld> log)
@@ -73,7 +84,9 @@ public sealed partial class SandboxWorld : IHostedService, IAsyncDisposable
         _file = Path.Combine(Options.DataPath, "world.json");
         Config = Load() ?? DefaultWorld.Create();
         Normalize(Config);
+        _dirty = true; // save once: repairs from Normalize and the current version stamp reach the file
         Env = new HouseEnvironment(Options.UtcOffsetHours, _rng);
+        _simTicks = Env.SimNow.UtcTicks;
         Env.SyncRooms(Config.Rooms);
         Env.SyncPeople(Config.People, Config.Rooms);
     }
@@ -92,6 +105,12 @@ public sealed partial class SandboxWorld : IHostedService, IAsyncDisposable
     }
 
     public long FeedHead => Interlocked.Read(ref _seq);
+
+    /// <summary>True when world.json couldn't be read or moved aside, so the sandbox won't overwrite it.</summary>
+    public bool SavingDisabled => _saveDisabled;
+
+    /// <summary>The simulated clock, readable from any thread (updated every tick).</summary>
+    public DateTimeOffset SimClock => new DateTimeOffset(Interlocked.Read(ref _simTicks), TimeSpan.Zero).ToOffset(TimeSpan.FromHours(Options.UtcOffsetHours));
     public DateTimeOffset StartedAt { get; } = DateTimeOffset.UtcNow;
 
     // ------------------------------------------------------------ persistence
@@ -99,14 +118,26 @@ public sealed partial class SandboxWorld : IHostedService, IAsyncDisposable
     private WorldConfig? Load()
     {
         if (!File.Exists(_file)) return null;
+        string text;
+        try
+        {
+            text = File.ReadAllText(_file);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Transient (locked, permissions, disk): keep the file where it is and don't overwrite it this run.
+            _saveDisabled = true;
+            _log.LogError(ex, "Could not read {File}; starting from the default house WITHOUT saving so the file isn't overwritten", _file);
+            return null;
+        }
         string? problem;
         try
         {
-            var w = JsonSerializer.Deserialize<WorldConfig>(File.ReadAllText(_file), JsonOptions);
+            var w = JsonSerializer.Deserialize<WorldConfig>(text, JsonOptions);
             if (w is not null && w.Version <= WorldConfig.CurrentVersion) return w;
             problem = w is null ? "it is empty" : $"it is version {w.Version}, newer than this sandbox ({WorldConfig.CurrentVersion})";
         }
-        catch (Exception ex)
+        catch (JsonException ex)
         {
             problem = ex.Message;
         }
@@ -119,39 +150,99 @@ public sealed partial class SandboxWorld : IHostedService, IAsyncDisposable
         }
         catch (Exception ex)
         {
-            _log.LogError(ex, "Could not use {File} ({Problem}) and could not move it aside", _file, problem);
+            _saveDisabled = true;
+            _log.LogError(ex, "Could not use {File} ({Problem}) and could not move it aside; saving is off so it isn't overwritten", _file, problem);
         }
         return null;
     }
 
-    /// <summary>Repairs a loaded world: unique device ids, known boards and parts, supported firmware, clamped values.</summary>
+    [GeneratedRegex("^[0-9A-Fa-f]{12}$")]
+    private static partial Regex MacPattern();
+
+    /// <summary>
+    /// Repairs a loaded world so a hand-edited or damaged world.json can't crash the host: unique device ids, names and
+    /// MACs, known boards and parts, valid part ids/names, supported firmware, clamped values, and leases that belong to
+    /// a device with no IP handed out twice.
+    /// </summary>
     private void Normalize(WorldConfig w)
     {
         w.Network ??= new NetworkConfig();
         w.Rooms ??= [];
         w.Devices ??= [];
         w.Leases ??= [];
-        w.Version = WorldConfig.CurrentVersion;
-        foreach (var r in w.Rooms) ClampRoom(r);
+        w.Rooms.RemoveAll(r => r is null || string.IsNullOrWhiteSpace(r.Id));
+        foreach (var r in w.Rooms)
+        {
+            if (string.IsNullOrWhiteSpace(r.Name)) r.Name = "Room";
+            ClampRoom(r);
+        }
         var ids = new HashSet<string>();
+        var macs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var keep = new List<DeviceConfig>();
         foreach (var d in w.Devices)
         {
             if (d is null || string.IsNullOrWhiteSpace(d.Id) || !ids.Add(d.Id)) { _log.LogWarning("Dropping a duplicate or unnamed device ({Id}) from world.json", d?.Id); continue; }
-            var board = Catalog.Board(d.Board);
+            var board = Catalog.Board(d.Board ?? "");
             if (board is null) { _log.LogWarning("Dropping device {Name}: unknown board '{Board}'", d.Name, d.Board); continue; }
-            if (!board.Firmwares.Contains(d.Firmware)) d.Firmware = board.Firmwares[0];
-            d.Parts ??= [];
-            var unknown = d.Parts.Where(p => p is null || Catalog.Part(p.Part) is null).ToList();
-            foreach (var p in unknown) _log.LogWarning("Device {Name}: dropping unknown part '{Part}'", d.Name, p?.Part);
-            d.Parts.RemoveAll(p => p is null || Catalog.Part(p.Part) is null);
-            foreach (var p in d.Parts) { p.Pins ??= []; p.Options ??= []; ClampOptions(p.Options); }
+            if (string.IsNullOrWhiteSpace(d.Name)) { d.Name = $"{board.Name} {d.Id[^Math.Min(4, d.Id.Length)..]}"; _log.LogWarning("Device {Id} had no name; called it {Name}", d.Id, d.Name); }
+            d.Name = d.Name.Trim();
+            if (d.Name.Length > 64) d.Name = d.Name[..64];
+            if (d.Mac is null || !MacPattern().IsMatch(d.Mac) || !macs.Add(d.Mac))
+            {
+                var old = d.Mac;
+                do d.Mac = DefaultWorld.NewMac(board.Id, _rng); while (!macs.Add(d.Mac));
+                _log.LogWarning("Device {Name} had a missing, invalid or duplicate MAC ({Old}); gave it {Mac}", d.Name, old, d.Mac);
+            }
+            if (d.RoomId is null || w.Rooms.All(r => r.Id != d.RoomId)) d.RoomId = w.Rooms.FirstOrDefault()?.Id ?? d.RoomId ?? "";
+            if (d.Firmware is null || !board.Firmwares.Contains(d.Firmware)) d.Firmware = board.Firmwares[0];
+            RepairParts(d, board);
             ClampSupply(d);
             if (!double.IsFinite(d.EnergyKwh) || d.EnergyKwh < 0) d.EnergyKwh = 0;
             keep.Add(d);
         }
         w.Devices.Clear();
         w.Devices.AddRange(keep);
+
+        var ips = new HashSet<string>();
+        foreach (var (mac, ip) in w.Leases.ToList())
+            if (!macs.Contains(mac) || keep.All(d => d.Mac != mac) || string.IsNullOrWhiteSpace(ip) || !ips.Add(ip))
+                w.Leases.Remove(mac);
+    }
+
+    /// <summary>Drops unknown parts and repairs ids, names, pins and options so <see cref="CheckParts"/> accepts them.</summary>
+    private void RepairParts(DeviceConfig d, BoardSpec board)
+    {
+        d.Parts ??= [];
+        foreach (var p in d.Parts.Where(p => p is null || Catalog.Part(p.Part ?? "") is null))
+            _log.LogWarning("Device {Name}: dropping unknown part '{Part}'", d.Name, p?.Part);
+        d.Parts.RemoveAll(p => p is null || Catalog.Part(p.Part ?? "") is null);
+        if (board.IsProduct) d.Parts.RemoveAll(p => Catalog.Part(p.Part)!.Interface != PartInterface.Relay);
+        if (d.Parts.Count > 32) d.Parts.RemoveRange(32, d.Parts.Count - 32);
+        var partIds = new HashSet<string>();
+        foreach (var p in d.Parts)
+        {
+            var spec = Catalog.Part(p.Part)!;
+            p.Name = string.IsNullOrWhiteSpace(p.Name) ? spec.Name : p.Name.Trim();
+            if (p.Name.Length > 64) p.Name = p.Name[..64];
+            if (p.Id is null || !PartIdPattern().IsMatch(p.Id) || partIds.Contains(p.Id))
+            {
+                var stem = DeviceDesign.Slug(p.Name);
+                if (!char.IsAsciiLetterLower(stem[0])) stem = "p_" + stem;
+                if (stem.Length > 36) stem = stem[..36];
+                var id = stem;
+                for (var i = 2; partIds.Contains(id); i++) id = $"{stem}_{i}";
+                p.Id = id;
+            }
+            partIds.Add(p.Id);
+            p.Pins = (p.Pins ?? []).Where(kv => kv.Value is not null && kv.Key.Length <= 16 && kv.Value.Length <= 16).Take(8).ToDictionary(kv => kv.Key, kv => kv.Value);
+            p.Options = (p.Options ?? []).Where(kv => kv.Key.Length <= 32).Take(16).ToDictionary(kv => kv.Key, kv => kv.Value);
+            if (p.Drives is not null && !DrivesKinds.Contains(p.Drives)) p.Drives = null;
+        }
+        if (CheckParts(d.Parts, board) is { } error)
+        {
+            _log.LogWarning("Device {Name}: its parts still don't check out ({Error}); removing them", d.Name, error);
+            d.Parts.Clear();
+        }
     }
 
     public void MarkDirty() => _dirty = true;
@@ -159,6 +250,7 @@ public sealed partial class SandboxWorld : IHostedService, IAsyncDisposable
     /// <summary>Serialises the configuration under the world lock (callers hold it) and writes it afterwards.</summary>
     private string SerializeConfig()
     {
+        Config.Version = WorldConfig.CurrentVersion; // stamped only when saving
         lock (_leaseLock) return JsonSerializer.Serialize(Config, JsonOptions);
     }
 
@@ -172,7 +264,7 @@ public sealed partial class SandboxWorld : IHostedService, IAsyncDisposable
     /// <summary>Saves if anything changed. Takes the world lock only to serialise.</summary>
     private async Task SaveIfDirtyAsync(CancellationToken ct)
     {
-        if (!_dirty) return;
+        if (!_dirty || _saveDisabled) return;
         string json;
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
@@ -234,13 +326,14 @@ public sealed partial class SandboxWorld : IHostedService, IAsyncDisposable
 
     public void OnSerial(string deviceId, string line) => AddFeed("serial", deviceId, line, null);
 
-    public void OnTraffic(string deviceId, MqttTraffic t) => AddFeed("mqtt", deviceId, null, t);
+    public void OnTraffic(string deviceId, MqttTraffic t) => AddFeed("mqtt", deviceId, null, t with { SimAt = SimClock });
 
     private void AddFeed(string kind, string deviceId, string? line, MqttTraffic? packet)
     {
+        var sim = SimClock;
         lock (_feedLock)
         {
-            _feed.AddLast(new FeedEntry(++_seq, kind, deviceId, line, packet));
+            _feed.AddLast(new FeedEntry(++_seq, kind, deviceId, line, packet) { At = packet?.At ?? DateTimeOffset.UtcNow, SimAt = sim });
             while (_feed.Count > 4000) _feed.RemoveFirst();
         }
     }
@@ -310,11 +403,23 @@ public sealed partial class SandboxWorld : IHostedService, IAsyncDisposable
 
             // Energy counters creep up every tick; persist them once a minute.
             if ((now - lastEnergy).TotalSeconds > 60) { lastEnergy = now; _dirty = true; }
-            if (_dirty && (now - lastSave).TotalSeconds > 1)
+            if (_dirty && !_saveDisabled && (now - lastSave).TotalSeconds > 1 && now >= _nextSaveAt)
             {
                 lastSave = now;
-                try { await SaveIfDirtyAsync(ct).ConfigureAwait(false); }
-                catch (Exception ex) when (!ct.IsCancellationRequested) { _log.LogError(ex, "Could not save {File}", _file); }
+                try
+                {
+                    await SaveIfDirtyAsync(ct).ConfigureAwait(false);
+                    if (_saveFailures > 0) _log.LogInformation("Saving {File} works again", _file);
+                    _saveFailures = 0;
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    // Log the first failure, then back off (2, 4, 8 ... up to 300 s) instead of failing every second.
+                    _saveFailures++;
+                    if (_saveFailures == 1) _log.LogError(ex, "Could not save {File}; retrying with back-off", _file);
+                    else _log.LogDebug(ex, "Still can't save {File} (attempt {Attempt})", _file, _saveFailures);
+                    _nextSaveAt = now.AddSeconds(Math.Min(300, Math.Pow(2, Math.Min(_saveFailures, 9))));
+                }
             }
         }
     }
@@ -341,6 +446,7 @@ public sealed partial class SandboxWorld : IHostedService, IAsyncDisposable
         }
         foreach (var gone in Env.Geysers.Keys.Where(k => !_devices.ContainsKey(k)).ToList()) Env.Geysers.Remove(gone);
         Env.Step(realSeconds, Config, now);
+        Interlocked.Exchange(ref _simTicks, Env.SimNow.UtcTicks);
         var sim = Config.Paused ? 0 : realSeconds * Config.Speed;
         foreach (var d in _devices.Values)
         {
@@ -454,7 +560,7 @@ public sealed partial class SandboxWorld : IHostedService, IAsyncDisposable
         return null;
     }
 
-    private static string? CheckText(DeviceDraft draft)
+    public static string? CheckText(DeviceDraft draft)
     {
         if (draft.Name is { Length: > 64 }) return "Keep the name under 64 characters.";
         if (draft.WifiSsid is { Length: > 32 }) return "A Wi-Fi network name is at most 32 characters.";
@@ -544,6 +650,7 @@ public sealed partial class SandboxWorld : IHostedService, IAsyncDisposable
             d.Name = UniqueName(name.Trim(), d.Id);
             rewire = reflash = true;
         }
+        vd.DesignChanged();
         if (reflash) vd.ClearDiscoveryThenReboot(); // retire the old entities, then reboot into the new firmware
         else if (rewire) vd.Reboot();
         return null;
@@ -563,11 +670,8 @@ public sealed partial class SandboxWorld : IHostedService, IAsyncDisposable
     /// <summary>Retires a removed device's discovery (bounded) and stops it. Never call under the world lock.</summary>
     public async Task TeardownAsync(VirtualDevice vd)
     {
-        if (vd.Firmware is { IsConnected: true } f)
-        {
-            try { await f.ClearDiscoveryAsync().WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false); } catch { /* broker gone */ }
-        }
-        await vd.DisposeAsync().ConfigureAwait(false);
+        // Stops its life cycle first (so it can't re-announce), then clears discovery, state and availability, then disposes.
+        await vd.RetireAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
         // Its life-cycle thread may have taken a lease again before it stopped.
         if (!_devices.Values.Any(d => d.Config.Mac == vd.Config.Mac)) ReleaseLease(vd.Config.Mac);
     }
@@ -640,7 +744,7 @@ public sealed partial class SandboxWorld : IHostedService, IAsyncDisposable
         if (_loop is not null) { try { await _loop.ConfigureAwait(false); } catch { } }
         try { await SaveIfDirtyAsync(CancellationToken.None).ConfigureAwait(false); }
         catch (Exception ex) { _log.LogError(ex, "Could not save {File} on shutdown", _file); }
-        foreach (var d in _devices.Values) await d.DisposeAsync().ConfigureAwait(false);
+        await Task.WhenAll(_devices.Values.Select(d => d.DisposeAsync().AsTask())).ConfigureAwait(false);
         _devices.Clear();
     }
 

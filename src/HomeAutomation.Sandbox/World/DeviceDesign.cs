@@ -15,7 +15,22 @@ public sealed record DesignedEntity(string ObjectId, string Name, PartConfig Par
     public string Key { get; init; } = ObjectId;
 }
 
-public sealed record PowerBudget(int IdleMa, int PeakMa, int SupplyMa, string Summary);
+/// <summary>
+/// Power budget. <see cref="PeakMa"/>/<see cref="IdleMa"/> are drawn from the supply at its own voltage (<see cref="SupplyVolts"/>),
+/// with converted rails counted through their converters; <see cref="Rails"/> has each rail at its own voltage.
+/// </summary>
+public sealed record PowerBudget(int IdleMa, int PeakMa, int SupplyMa, string Summary)
+{
+    public double SupplyVolts { get; init; }
+    public IReadOnlyList<RailPower> Rails { get; init; } = [];
+    public SupplySuggestion? SuggestedSupply { get; init; }
+}
+
+/// <summary>Load on one rail at its own voltage.</summary>
+public sealed record RailPower(string Id, string Label, double Volts, int PeakMa, int IdleMa, int CapacityMa, string Source);
+
+/// <summary>A catalogue supply that runs the whole design with at least 20 % headroom, plus the converters it needs.</summary>
+public sealed record SupplySuggestion(string Id, string Label, string Kind, double Volts, int Ma, int LoadMa, int HeadroomPct, IReadOnlyList<string> Converters, string Reason, bool IsCurrent);
 
 /// <summary>Electrical and firmware rules for a board + parts design: pins, buses, power, firmware support.</summary>
 public static class DeviceDesign
@@ -126,15 +141,97 @@ public static class DeviceDesign
         if (src is not null && board?.IsProduct != true)
         {
             var capMa = src.CapacityA * 1000;
-            return new PowerBudget((int)idle, (int)peak, d.SupplyMa, src.PeakA * 1000 > capMa
-                ? $"Peak {src.PeakA:0.00} A from the {plan.Supply} is more than it can give ({src.CapacityA:0.0#} A): expect brownout resets at full brightness."
-                : $"Peak {src.PeakA:0.00} A of {src.CapacityA:0.0#} A from the {plan.Supply}.");
+            var rails = plan.Rails.Select(r => new RailPower(r.Id, r.Label, r.Volts, (int)Math.Round(r.PeakA * 1000), (int)Math.Round(r.IdleA * 1000), (int)Math.Round(r.CapacityA * 1000), r.Source)).ToList();
+            var summary = src.PeakA * 1000 > capMa
+                ? $"Peak {Circuit.Amps(src.PeakA)} from the {plan.Supply} is more than it can give ({Circuit.Amps(src.CapacityA)}): expect brownout resets at full brightness."
+                : $"Peak {Circuit.Amps(src.PeakA)} of {Circuit.Amps(src.CapacityA)} from the {plan.Supply}.";
+            var others = rails.Where(r => r.Id != "src" && r.PeakMa > 0 && Math.Abs(r.Volts - src.Volts) > 0.3).ToList();
+            if (others.Count > 0)
+                summary += " Per rail: " + string.Join(", ", others.Select(r => $"{r.Label} {Circuit.Amps(r.PeakMa / 1000.0)}")) + ".";
+            // Peak and idle at the supply's own voltage: a 12 V strip is counted at 12 V, the ESP through its buck.
+            return new PowerBudget((int)Math.Round(src.IdleA * 1000), (int)Math.Round(src.PeakA * 1000), d.SupplyMa, summary)
+            {
+                SupplyVolts = src.Volts,
+                Rails = rails,
+                SuggestedSupply = SuggestSupply(d, board!, plan),
+            };
         }
-        var summary = peak > d.SupplyMa
-            ? $"Peak {peak / 1000:0.00} A is more than the {d.SupplyMa / 1000.0:0.0} A supply: expect brownout resets at full brightness."
-            : $"Peak {peak / 1000:0.00} A of {d.SupplyMa / 1000.0:0.0} A available.";
-        return new PowerBudget((int)idle, (int)peak, d.SupplyMa, summary);
+        var productSummary = peak > d.SupplyMa
+            ? $"Peak {Circuit.Amps(peak / 1000)} is more than the {Circuit.Amps(d.SupplyMa / 1000.0)} supply: expect brownout resets at full brightness."
+            : $"Peak {Circuit.Amps(peak / 1000)} of {Circuit.Amps(d.SupplyMa / 1000.0)} available.";
+        return new PowerBudget((int)idle, (int)peak, d.SupplyMa, productSummary) { SupplyVolts = d.SupplyVolts };
     }
+
+    /// <summary>
+    /// The smallest catalogue supply of the right voltage that runs every rail with at least 20 % headroom (12 V when a 12 V
+    /// strip is fitted, with a buck for the board). Null for battery/mains builds that already work, or when nothing fits.
+    /// </summary>
+    public static SupplySuggestion? SuggestSupply(DeviceConfig d, BoardSpec board, CircuitPlan plan)
+    {
+        if (board.IsProduct) return null;
+        var current = plan.Rails.FirstOrDefault(r => r.Id == "src");
+        var currentOk = current is not null && current.PeakA * 1.2 <= current.CapacityA && !plan.Issues.Any(i => i.Level == "error" && IsSupplyIssue(i));
+        if (d.SupplyKind is "battery" or "mains" && currentOk) return null;
+        var needsVolts = d.Parts.Any(p => Catalog.Part(p.Part)?.Supply == "12V") ? 12.0 : 5.0;
+        var candidates = Circuit.Supplies.Where(x => x.Kind is "usb" or "psu" && Math.Abs(x.Volts - needsVolts) < 0.2)
+            .Where(x => board.Family != "rpi" || needsVolts > 5 || x.Id.StartsWith("pi-", StringComparison.Ordinal))
+            .OrderBy(x => x.Ma);
+        foreach (var c in candidates)
+        {
+            var trial = Clone(d, c);
+            var tp = c.Kind == d.SupplyKind && Math.Abs(c.Volts - d.SupplyVolts) < 0.2 && c.Ma == d.SupplyMa ? plan : Circuit.Plan(trial);
+            var src = tp.Rails.FirstOrDefault(r => r.Id == "src");
+            if (src is null || src.PeakA * 1.2 > src.CapacityA) continue;
+            if (tp.Issues.Any(i => i.Level == "error" && IsSupplyIssue(i))) continue;
+            // Every converted rail needs the same headroom as the supply.
+            if (tp.Rails.Any(r => r.FedFrom == "src" && r.CapacityA > 0 && r.PeakA * 1.2 > r.CapacityA)) continue;
+            var converters = tp.Bom.Where(b => b.Category == "power" && b.Added && (b.Name.Contains("buck", StringComparison.OrdinalIgnoreCase) || b.Name.Contains("DC-DC", StringComparison.Ordinal)))
+                .Select(b => $"{(b.Qty > 1 ? $"{b.Qty} x " : "")}{b.Name} ({b.Spec})").ToList();
+            var headroom = (int)Math.Floor((src.CapacityA / Math.Max(0.001, src.PeakA) - 1) * 100);
+            var reason = needsVolts > 5
+                ? $"The 12 V strip sets the supply voltage; {Circuit.Amps(src.PeakA)} peak for every rail leaves {headroom}% headroom" + (converters.Count > 0 ? ", with a buck for the 5 V side." : ".")
+                : $"{Circuit.Amps(src.PeakA)} peak for every rail leaves {headroom}% headroom.";
+            return new SupplySuggestion(c.Id, c.Label, c.Kind, c.Volts, c.Ma, (int)Math.Round(src.PeakA * 1000), headroom, converters, reason,
+                c.Kind == d.SupplyKind && Math.Abs(c.Volts - d.SupplyVolts) < 0.2 && c.Ma == d.SupplyMa);
+        }
+        return null;
+    }
+
+    private static bool IsSupplyIssue(DesignIssue i)
+        => i.PartId is null && (i.Message.Contains("supply", StringComparison.OrdinalIgnoreCase) || i.Message.Contains("converter", StringComparison.OrdinalIgnoreCase) || i.Message.Contains("V into", StringComparison.Ordinal));
+
+    private static DeviceConfig Clone(DeviceConfig d, Circuit.SupplyOption s) => new()
+    {
+        Id = d.Id, Name = d.Name, RoomId = d.RoomId, Mac = d.Mac, Board = d.Board, Firmware = d.Firmware, Parts = d.Parts,
+        SupplyKind = s.Kind, SupplyVolts = s.Volts, SupplyMa = s.Ma,
+    };
+
+    /// <summary>A DS18B20's 64-bit ROM address, stable per device and part: family 0x28, 48-bit serial, Dallas CRC-8 (ESPHome's byte order).</summary>
+    public static ulong OneWireAddress(DeviceConfig d, PartConfig p)
+    {
+        var h = 14695981039346656037UL; // FNV-1a: stable across runs, unlike string.GetHashCode
+        foreach (var ch in (d.Mac ?? "") + "/" + p.Id) { h ^= ch; h *= 1099511628211UL; }
+        Span<byte> rom = stackalloc byte[7];
+        rom[0] = 0x28;
+        for (var i = 0; i < 6; i++) rom[i + 1] = (byte)(h >> (8 * i));
+        byte crc = 0;
+        foreach (var b in rom)
+        {
+            var inb = b;
+            for (var i = 0; i < 8; i++)
+            {
+                var mix = (crc ^ inb) & 1;
+                crc >>= 1;
+                if (mix != 0) crc ^= 0x8C;
+                inb >>= 1;
+            }
+        }
+        ulong addr = 0;
+        for (var i = 0; i < 7; i++) addr |= (ulong)rom[i] << (8 * i);
+        return addr | ((ulong)crc << 56);
+    }
+
+    public static string OneWireHex(ulong address) => "0x" + address.ToString("x16", CultureInfo.InvariantCulture);
 
     public static IReadOnlyList<DesignIssue> Validate(DeviceConfig d) => Validate(d, Circuit.Plan(d));
 
@@ -192,28 +289,29 @@ public static class DeviceDesign
                         || (role == "scl" && !string.Equals(i2cBus.Scl, pin.Name, StringComparison.OrdinalIgnoreCase)))
                         issues.Add(new("warning", $"{p.Name}: put all I2C parts on one bus ({i2cBus.Sda}/{i2cBus.Scl}).", p.Id));
                 }
-                if (pin.Has(PinFlags.Strapping))
+                var boot = BootStrapIssue(board, pin.Name, p, spec, role);
+                if (boot is not null) issues.Add(boot);
+                else if (pin.Has(PinFlags.Strapping))
                     issues.Add(new(pin.Name == "GPIO12" && board.Id == "esp32-devkit" ? "error" : "warning", $"{p.Name}: {pin.Name} is a {pin.Note}.", p.Id));
                 if (pin.Has(PinFlags.Usb)) issues.Add(new("warning", $"{p.Name}: {pin.Name} is {pin.Note}; you lose USB flashing and logs.", p.Id));
-                if (pin.Has(PinFlags.Uart0)) issues.Add(new("warning", $"{p.Name}: {pin.Name} is {pin.Note}; set logger baud_rate: 0.", p.Id));
-                if (pin.Has(PinFlags.OnboardLed)) issues.Add(new("info", $"{p.Name}: {pin.Name} also drives the {pin.Note}.", p.Id));
+                if (pin.Has(PinFlags.Uart0))
+                {
+                    // The logger only uses UART0 TX; RX is driven by the board's USB-serial chip while the cable is plugged in.
+                    if (IsUart0Tx(board, pin.Name))
+                        issues.Add(new("warning", $"{p.Name}: {pin.Name} is {pin.Note}; set logger baud_rate: 0 so the log doesn't drive it.", p.Id));
+                    else
+                        issues.Add(new("warning", $"{p.Name}: {pin.Name} is {pin.Note}; the board's USB-serial chip drives it while the USB cable is connected, so unplug USB (power it from 5V) when using this pin.", p.Id));
+                }
+                if (pin.Has(PinFlags.OnboardLed)) issues.Add(new("info", $"{p.Name}: {pin.Name} also drives the board's on-board LED ({pin.Note}).", p.Id));
                 var pulledUpInput = spec.Id is "reed" or "button";
                 if (pulledUpInput && NoInternalPullup(board, pin.Name))
                     issues.Add(new("warning", $"{p.Name}: {pin.Name} has no internal pull-up; add a 10 k resistor to 3.3 V (the plan and BOM include it).", p.Id));
 
-                // ESP8266 boot pins: GPIO15 has a 10 k pull-down and must be low at reset.
-                if (board.Family == "esp8266" && pin.Name == "GPIO15")
-                {
-                    if (spec.Id is "reed" or "button" or "dht22" or "ds18b20")
-                        issues.Add(new("error", $"{p.Name}: GPIO15 must be low at boot (10 k pull-down on the board). A pulled-up input or a button to GND holds it in the wrong state and the board won't boot. Use another pin.", p.Id));
-                    if (spec.Interface == PartInterface.Relay)
-                        issues.Add(new("error", $"{p.Name}: active-low relay modules pull their input high, which holds GPIO15 high at boot and stops the ESP8266 booting. Use another pin.", p.Id));
-                }
                 // Classic ESP32 pins that toggle or carry PWM/UART output during boot.
                 if (board.Id == "esp32-devkit" && spec.Interface == PartInterface.Relay && PinNumber(pin.Name) is 1 or 3 or 5 or 14 or 15)
                     issues.Add(new("warning", $"{p.Name}: {pin.Name} toggles during boot, so the relay clicks on briefly at every reset. Use a pin such as GPIO16-19, 21-23, 25-27 or 32-33.", p.Id));
                 if (spec.Interface == PartInterface.LedStrip && board.Family == "esp8266" && pin.Name is not ("GPIO2" or "GPIO3"))
-                    issues.Add(new("error", $"{p.Name}: on the ESP8266 an addressable strip needs GPIO2 (UART1 method) or GPIO3 (DMA method) for glitch-free timing with Wi-Fi on.", p.Id));
+                    issues.Add(new("warning", $"{p.Name}: on {pin.Name} the ESP8266 can only bit-bang the strip, which works but flickers when Wi-Fi is busy. GPIO2 (UART1 method) or GPIO3 (DMA method) give glitch-free timing.", p.Id));
             }
 
             if (spec.I2cAddress is { } addr)
@@ -228,14 +326,28 @@ public static class DeviceDesign
                 if (board.Family == "rpi" && p.Pins.GetValueOrDefault("data") is { } dp && !dp.Equals("GPIO18", StringComparison.OrdinalIgnoreCase))
                     issues.Add(new("error", $"{p.Name}: on a Raspberry Pi the WS281x driver needs GPIO18 (PWM).", p.Id));
                 if (!board.Is5VTolerant)
-                    issues.Add(new("info", $"{p.Name}: 3.3 V data is below the strip's 3.5 V threshold, so the plan includes a 74AHCT125 level shifter (U7).", p.Id));
+                    issues.Add(new("info", $"{p.Name}: 3.3 V data is below the strip's 3.5 V threshold, so the plan includes a 74AHCT125 level shifter (one chip serves up to four strips).", p.Id));
+                if (spec.Id == "ws2815")
+                    issues.Add(new("info", $"{p.Name}: tie the first pixel's BI (backup data in) to GND; leaving it floating makes the first pixels flicker.", p.Id));
             }
-            if (spec.Supply == "5V" && board.Family != "rpi")
+            // The power meter has its own (non-isolated, mains-referenced) supply advice.
+            if (spec.Supply == "5V" && board.Family != "rpi" && spec.Interface != PartInterface.PowerMeter)
                 issues.Add(new("info", $"{p.Name}: needs 5 V; take it from the 5V/VIN pin, not 3V3.", p.Id));
+            if (spec.Interface == PartInterface.PowerMeter && !board.Is5VTolerant)
+                issues.Add(new("info", $"{p.Name}: CF and CF1 are 5 V outputs; the plan adds a 10 k / 20 k divider on each so the {board.Name} sees 3.3 V.", p.Id));
             if (spec.Interface == PartInterface.PowerMeter && !d.Parts.Any(x => Catalog.Part(x.Part)?.Interface == PartInterface.Relay))
                 issues.Add(new("warning", $"{p.Name}: there is no relay on this device to measure.", p.Id));
             if (spec.Id == "ld2410" && board.Id == "esp8266-d1mini")
-                issues.Add(new("warning", $"{p.Name}: 256000 baud on the ESP8266's software UART is unreliable.", p.Id));
+            {
+                var tx = p.Pins.GetValueOrDefault("tx");
+                var rx = p.Pins.GetValueOrDefault("rx");
+                var uart0 = string.Equals(tx, "GPIO1", StringComparison.OrdinalIgnoreCase) && string.Equals(rx, "GPIO3", StringComparison.OrdinalIgnoreCase);
+                var swapped = string.Equals(tx, "GPIO15", StringComparison.OrdinalIgnoreCase) && string.Equals(rx, "GPIO13", StringComparison.OrdinalIgnoreCase);
+                if (!uart0 && !swapped)
+                    issues.Add(new("warning", $"{p.Name}: 256000 baud on the ESP8266's software UART is unreliable. Use hardware UART0: TX GPIO1 / RX GPIO3 with logger baud_rate: 0 (unplug USB, its serial chip drives GPIO3), or the swapped UART0 pins TX GPIO15 / RX GPIO13 (never put the radar's TX on GPIO15: it idles high and the board won't boot).", p.Id));
+                else if (swapped)
+                    issues.Add(new("info", $"{p.Name}: swapped UART0 (TX GPIO15, RX GPIO13): keep the board's 10 k pull-down on GPIO15 so it is low at reset.", p.Id));
+            }
         }
 
         foreach (var (pin, users) in used)
@@ -256,6 +368,45 @@ public static class DeviceDesign
             issues.Add(new("info", "This device has no entities yet; the hub will see nothing to control."));
         return issues;
     }
+
+    /// <summary>
+    /// Boot-strapping rules: ESP8266 GPIO15 must be low at reset; ESP8266 GPIO0/GPIO2 and classic ESP32 GPIO0 must be high.
+    /// Parts that hold the pin in the wrong state are errors; ones that only might (a PIR that sees motion, a pressed button) warnings.
+    /// </summary>
+    private static DesignIssue? BootStrapIssue(BoardSpec board, string pin, PartConfig p, PartSpec spec, string role)
+    {
+        if (board.Family == "esp8266" && pin == "GPIO15")
+        {
+            if (spec.Id is "reed" or "button" or "dht22" or "ds18b20")
+                return new("error", $"{p.Name}: GPIO15 must be low at boot (10 k pull-down on the board). A pulled-up input or a button to GND holds it in the wrong state and the board won't boot. Use another pin.", p.Id);
+            if (spec.Interface == PartInterface.Relay)
+                return new("error", $"{p.Name}: active-low relay modules pull their input high, which holds GPIO15 high at boot and stops the ESP8266 booting. Use another pin.", p.Id);
+            if (spec.Interface == PartInterface.I2c)
+                return new("error", $"{p.Name}: the I2C pull-ups hold GPIO15 high at reset, so the ESP8266 won't boot. Use another pin.", p.Id);
+            if (spec.Interface == PartInterface.Uart && role == "rx")
+                return new("error", $"{p.Name}: the radar's TX idles high, which holds GPIO15 high at reset and stops the ESP8266 booting. Use GPIO15 only for the ESP's TX (swapped UART0).", p.Id);
+            if (spec.Id is "hc-sr501" or "am312")
+                return new("warning", $"{p.Name}: GPIO15 must be low at reset; a PIR that sees motion while the board powers up holds it high and it won't boot.", p.Id);
+            return null;
+        }
+        var mustBeHigh = (board.Family == "esp8266" && pin is "GPIO0" or "GPIO2") || (board.Id == "esp32-devkit" && pin == "GPIO0");
+        if (!mustBeHigh) return null;
+        if (spec.Id == "reed")
+            return new("error", $"{p.Name}: {pin} must be high at reset; a closed reed switch pulls it to GND and the board boots into flash mode (or not at all). Use another pin.", p.Id);
+        if (spec.Id is "hc-sr501" or "am312")
+            return new("error", $"{p.Name}: {pin} must be high at reset, but the PIR's output idles low, so the board won't boot normally. Use another pin.", p.Id);
+        if (spec.Id == "button")
+            return new("warning", $"{p.Name}: {pin} must be high at reset; holding the button while powering up boots into flash mode.", p.Id);
+        return null;
+    }
+
+    /// <summary>The UART0 TX pin (the one the logger drives).</summary>
+    private static bool IsUart0Tx(BoardSpec board, string pin) => board.Id switch
+    {
+        "esp32-s3" => pin == "GPIO43",
+        "esp32-c6" => pin == "GPIO16",
+        _ => pin == "GPIO1",
+    };
 
     public static string FirmwareName(string fw) => fw switch
     {
@@ -318,7 +469,10 @@ public static class DeviceDesign
         else
             sb.AppendLine($"esp32:\n  board: {board?.PlatformBoard}\n  framework:\n    type: esp-idf");
         sb.AppendLine();
-        sb.AppendLine("logger:\nota:\n  - platform: esphome\n    password: !secret ota_password\n");
+        sb.AppendLine("logger:\n");
+        // api: + ota: match the _esphomelib._tcp mDNS service the board announces (port 6053).
+        sb.AppendLine("api:\n  encryption:\n    key: !secret api_encryption_key   # 32-byte base64 key, e.g. from `esphome wizard` or the ESPHome dashboard\n");
+        sb.AppendLine("ota:\n  - platform: esphome\n    password: !secret ota_password\n");
         sb.AppendLine("wifi:\n  ssid: !secret wifi_ssid\n  password: !secret wifi_password\n  ap: {}\n\ncaptive_portal:\nimprov_serial:");
         if (board?.HasBle == true) sb.AppendLine("esp32_improv:\n  authorizer: none");
         sb.AppendLine();
@@ -371,7 +525,7 @@ public static class DeviceDesign
                     sensors.Append($"  - platform: dallas_temp\n    name: {Name(p)}\n");
                     if (oneWire.Count > 1) sensors.Append($"    one_wire_id: {EsphomeId("ow_" + bus.Key)}\n");
                     if (bus.Count() > 1)
-                        sensors.Append("    # Several sensors share this bus: copy each one's 64-bit address from the boot log (one_wire scan).\n    address: 0x0000000000000000   # placeholder, replace\n");
+                        sensors.Append($"    # Several sensors share this bus. This is the simulated probe's address from the boot log (one_wire scan);\n    # a real probe has its own: copy it from your board's boot log.\n    address: {OneWireHex(OneWireAddress(d, p))}\n");
                     sensors.AppendLine($"    resolution: 12\n    update_interval: {interval}s");
                     break;
                 case "bh1750":
@@ -415,8 +569,8 @@ public static class DeviceDesign
                     {
                         var method = dataPin.Equals("GPIO2", StringComparison.OrdinalIgnoreCase) ? "\n    method:\n      type: esp8266_uart\n      bus: 1"
                             : dataPin.Equals("GPIO3", StringComparison.OrdinalIgnoreCase) ? "\n    method:\n      type: esp8266_dma"
-                            : "\n    # Unsupported pin: on the ESP8266 use GPIO2 (UART1) or GPIO3 (DMA).";
-                        platform = $"neopixelbus\n    type: GRB\n    variant: WS2812{method}";
+                            : "\n    method:\n      type: bit_bang   # works on any pin but flickers with Wi-Fi busy; GPIO2 (UART1) or GPIO3 (DMA) are glitch-free";
+                        platform = $"neopixelbus\n    type: GRB\n    variant: {(spec.Id == "ws2815" ? "WS2813   # WS2815 timing" : "WS2812")}{method}";
                     }
                     else platform = "esp32_rmt_led_strip\n    chipset: WS2812\n    rgb_order: GRB";
                     lights.AppendLine($"  - platform: {platform}\n    id: {EsphomeId(p.Id)}\n    name: {Name(p)}\n    pin: {dataPin}\n    num_leds: {Num(Circuit.StripLeds(p, spec))}\n    restore_mode: RESTORE_DEFAULT_OFF\n    effects:\n      - addressable_rainbow:\n          name: Rainbow\n      - addressable_color_wipe:\n          name: Color Wipe\n      - addressable_twinkle:\n          name: Twinkle");

@@ -4,6 +4,8 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { CSS2DObject, CSS2DRenderer } from 'three/examples/jsm/renderers/CSS2DRenderer.js'
 import type { BoardSpec, CircuitPlan, DeviceConfig, DeviceView, PartSpec } from '../lib/types'
 import { ledTint, stripProfile, stripState } from '../lib/circuit'
+import { fmtAmps } from '../lib/format'
+import { placeLabel, type LabelSpot } from '../lib/labels3d'
 
 interface Props {
   config: Pick<DeviceConfig, 'board' | 'parts' | 'supplyKind' | 'supplyVolts' | 'supplyMa' | 'name'>
@@ -98,6 +100,7 @@ export default function Build3D({ config, plan, board, parts, device }: Props) {
       return mesh
     }
     const labelObjs: CSS2DObject[] = []
+    const placed: LabelSpot[] = []
     const label = (text: string, sub: string, at: THREE.Vector3, tone = '') => {
       const div = document.createElement('div')
       div.className = `build3d-label ${tone}`
@@ -109,7 +112,9 @@ export default function Build3D({ config, plan, board, parts, device }: Props) {
       // and the supply's sits higher than the converter's so the two don't pile up.
       if (at.x < -3) o.center.set(0.1, 0.5)
       if (at.x < -6) at = at.clone().add(new THREE.Vector3(0, 0.6, -0.4))
-      o.position.copy(at)
+      // Neighbouring labels would overlap on screen: stagger them vertically.
+      const spot = placeLabel(placed, { x: at.x, y: at.y, z: at.z })
+      o.position.set(spot.x, spot.y, spot.z)
       scene.add(o)
       labelObjs.push(o)
     }
@@ -236,7 +241,7 @@ export default function Build3D({ config, plan, board, parts, device }: Props) {
     if (stripCount > 0) {
       box(0.35, 0.05, 0.25, mat(0x1d4fa8), -0.4, 0.05, -0.4)
       box(0.18, 0.06, 0.12, mat(0x111111), -0.4, 0.1, -0.4)
-      label('U7', '74AHCT125 level shifter', new THREE.Vector3(-0.4, 0.5, -0.4))
+      label(plan.bom.find((b) => /74AHCT125|level shift/i.test(`${b.name} ${b.spec}`))?.ref || 'U7', '74AHCT125 level shifter', new THREE.Vector3(-0.4, 0.5, -0.4))
     }
     let stripRow = 0
     for (const p of physical) {
@@ -266,7 +271,7 @@ export default function Build3D({ config, plan, board, parts, device }: Props) {
         light.position.set(x0 + visualLen / 2, 1.2, z + 0.8)
         scene.add(light)
         stripMeshes.push({ inst, partId: p.id, n, light })
-        label(p.id.toUpperCase(), `${plan1.chip} · ${plan1.leds} LEDs · ${plan1.lengthM} m · ${plan1.peakA} A peak`, new THREE.Vector3(x0 + visualLen / 2, 0.5, z - 0.4))
+        label(p.name || spec.name, `${plan1.chip} · ${plan1.leds} LEDs · ${plan1.lengthM} m · ${fmtAmps(plan1.peakA)} peak`, new THREE.Vector3(x0 + visualLen / 2, 0.5, z - 0.4))
         // Data: MCU → level shifter → 330 Ω → first pixel.
         const pin = pinAt(pinIx++)
         run(pin, [-0.55, 0.1, -0.4], DATA, 0.5, 0.025)
@@ -317,7 +322,7 @@ export default function Build3D({ config, plan, board, parts, device }: Props) {
         case 'ld2410': box(0.4, 0.04, 0.3, mat(0x101010), 0, 0.09, 0, g); break
         default: box(0.22, 0.06, 0.22, mat(0x111111), 0, 0.1, 0, g)
       }
-      label(p.id.toUpperCase(), p.name, new THREE.Vector3(x, 0.75, z))
+      label(p.name || spec.name, spec.name.split(' (')[0], new THREE.Vector3(x, 0.75, z))
       const color = spec.interface === 'I2c' ? SIG : DATA
       sigPins.forEach((_, i) => run(pinAt(pinIx++), [x - 0.3 + i * 0.12, 0.08, z - 0.25], color, 0.5, 0.022))
       run([-2 + pcbW / 2 - 0.1, 0.18, 1 - pcbD / 2 + 0.05], [x + 0.2, 0.08, z - 0.25], spec.supply === '5V' || spec.interface === 'Relay' ? RED : 0xff9a3c, 0.45, 0.022)

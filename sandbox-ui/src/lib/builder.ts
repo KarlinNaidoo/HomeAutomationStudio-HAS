@@ -1,4 +1,5 @@
 import type { BoardSpec, Catalog, DesignCheck, PartConfig, PartSpec, PinInfo, SupplyOption } from './types'
+import { fmtAmps } from './format'
 
 export const has = (p: PinInfo, flag: string) => p.flags.split(', ').includes(flag)
 export const risky = (p: PinInfo) => ['Flash', 'Strapping', 'Usb', 'Uart0', 'OnboardLed'].some((f) => has(p, f))
@@ -49,10 +50,20 @@ export function autoPins(board: BoardSpec, spec: PartSpec, parts: PartConfig[], 
   const pins: Record<string, string> = {}
   const taken = new Set(used.keys())
   for (const role of spec.pinRoles) {
-    const pick = board.pins.find((p) => !taken.has(p.name) && !risky(p) && pinFits(board, spec, role, p.name))
+    const preferred = preferredPins(board, spec)
+      .map((n) => board.pins.find((p) => p.name === n))
+      .find((p) => p && !taken.has(p.name) && pinFits(board, spec, role, p.name))
+    const pick = preferred ?? board.pins.find((p) => !taken.has(p.name) && !risky(p) && pinFits(board, spec, role, p.name))
     if (pick) { pins[role] = pick.name; taken.add(pick.name) }
   }
   return pins
+}
+
+/** Pins a part should get first, before the generic "first safe GPIO" pick. On an ESP8266 an addressable strip
+ * only drives reliably from GPIO3 (the DMA / I2S output) or GPIO2 (UART1); any other pin bit-bangs and flickers. */
+export function preferredPins(board: BoardSpec, spec: PartSpec): string[] {
+  if (spec.interface === 'LedStrip' && board.family === 'esp8266') return ['GPIO3', 'GPIO2']
+  return []
 }
 
 /** After switching boards: keep pins that still exist and fit, re-pick for parts that lost theirs or now clash. */
@@ -109,26 +120,57 @@ export function powerProblems(check: DesignCheck | null) {
     .filter((i) => (i.level === 'error' && /suppl|power|brown|volt|psu|cell|\d\s?V\b/i.test(i.message)) || (/brown ?out/i.test(i.message)))
     .map((i) => i.message)
   if (check.power.supplyMa > 0 && check.power.peakMa > check.power.supplyMa) {
-    msgs.unshift(`Peak draw ${(check.power.peakMa / 1000).toFixed(2)} A is more than the ${(check.power.supplyMa / 1000).toFixed(2)} A supply can give.`)
+    msgs.unshift(`Peak draw ${fmtAmps(check.power.peakMa / 1000)} is more than the ${fmtAmps(check.power.supplyMa / 1000)} supply can give.`)
   }
   return [...new Set(msgs)]
 }
 
-/** A supply that covers the design: the planner's own suggestion if it gives one, else the smallest catalog
- * option at the same voltage (USB or PSU) with ~20 % headroom over the peak. */
-export function suggestSupply(check: DesignCheck | null, options: SupplyOption[], current: { supplyKind: string; supplyVolts: number; supplyMa: number }): SupplyOption | null {
+/** What the backend planner suggests (newer sandboxes): a catalog supply plus why. All fields optional. */
+export interface PlannedSupply extends Partial<SupplyOption> {
+  loadMa?: number
+  headroomPct?: number
+  converters?: string[]
+  reason?: string
+  isCurrent?: boolean
+}
+
+type CheckWithSuggestion = DesignCheck & {
+  suggestedSupply?: string | PlannedSupply | null
+  power: DesignCheck['power'] & { suggestedSupply?: string | PlannedSupply | null; supplyVolts?: number }
+}
+
+/** The highest voltage any load in the design needs (12 V for a WS2815 strip, else 5 V). */
+export function neededVolts(check: DesignCheck) {
+  return Math.max(5, ...(check.circuit?.strips ?? []).map((s) => s.volts))
+}
+
+/** A supply that covers the design: the planner's own suggestion if it gives one, else the smallest USB/PSU option
+ * at the highest voltage the loads need, with at least 20 % headroom over the summed peak load. */
+export function suggestSupply(check: DesignCheck | null, options: SupplyOption[], current: { supplyKind: string; supplyVolts: number; supplyMa: number }): (SupplyOption & PlannedSupply) | null {
   if (!check) return null
-  const planned = (check as DesignCheck & { suggestedSupply?: string | SupplyOption | null }).suggestedSupply
-    ?? (check.power as DesignCheck['power'] & { suggestedSupply?: string | SupplyOption | null }).suggestedSupply
-  if (planned) {
-    const o = typeof planned === 'string' ? options.find((x) => x.id === planned) : planned
-    if (o) return o
+  const c = check as CheckWithSuggestion
+  const hasPlanned = 'suggestedSupply' in c || 'suggestedSupply' in (c.power ?? {})
+  const planned = c.suggestedSupply ?? c.power?.suggestedSupply
+  if (hasPlanned) {
+    if (!planned) return null
+    if (typeof planned === 'string') return options.find((x) => x.id === planned) ?? null
+    if (planned.isCurrent) return null
+    const base = planned.id ? options.find((x) => x.id === planned.id) : undefined
+    const merged = { ...base, ...planned } as SupplyOption & PlannedSupply
+    if (merged.kind == null || merged.volts == null || merged.ma == null) return null
+    merged.label = merged.label ?? `${merged.volts} V ${fmtAmps(merged.ma / 1000)}`
+    return merged
   }
   if (current.supplyKind === 'mains' || current.supplyKind === 'battery') return null
-  const needMa = check.power.peakMa * 1.2
-  if (check.power.peakMa <= check.power.supplyMa) return null
+  const needV = neededVolts(check)
+  // Peak load as power, at the supply's own voltage, then as current at the voltage we need.
+  const loadW = (check.power.peakMa / 1000) * (c.power.supplyVolts ?? current.supplyVolts)
+  const needMa = (loadW / needV) * 1000 * 1.2
+  const sameVolts = (v: number) => Math.abs(v - needV) < 0.2
+  // Only when there is a problem: wrong voltage for the loads, or the peak is more than the supply gives.
+  if (current.supplyVolts >= needV - 0.2 && check.power.peakMa <= check.power.supplyMa) return null
   const pick = options
-    .filter((o) => (o.kind === 'usb' || o.kind === 'psu') && Math.abs(o.volts - current.supplyVolts) < 0.2 && o.ma >= needMa && o.ma > current.supplyMa)
+    .filter((o) => (o.kind === 'usb' || o.kind === 'psu') && sameVolts(o.volts) && o.ma >= needMa)
     .sort((a, b) => a.ma - b.ma)[0]
   return pick ?? null
 }

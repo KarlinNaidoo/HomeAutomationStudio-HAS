@@ -170,7 +170,7 @@ export function Schematic({ model, strips }: { model: SchematicModel; strips: St
           ))}
 
           {placed.map((p) => (
-            <BlockView key={p.block.ref} p={p} railLabel={railLabel} strip={strips.find((s) => s.partId.toUpperCase() === p.block.ref)}
+            <BlockView key={p.block.ref} p={p} railLabel={railLabel} strip={stripFor(strips, p.block)}
               onHover={setHover} dim={hover !== null && hover !== p.block.ref && hover !== 'U1' && !links.some((l) => (l.fromRef === hover && l.toRef === p.block.ref) || (l.toRef === hover && l.fromRef === p.block.ref))} />
           ))}
         </svg>
@@ -294,7 +294,7 @@ function SignalWire({ link, k, from, to, channelX, dim }: { link: SchematicLink;
       <circle cx={x2} cy={y2} r={3} fill="#7cc4ff" />
       {items.map((it, j) => {
         const x = slot(j)
-        if (it.kind === 'resistor') return <Resistor key={j} x={x} y={y2} label={it.label} />
+        if (it.kind === 'resistor' || it.kind === 'divider') return <Resistor key={j} x={x} y={y2} label={it.label} />
         if (it.kind === 'ic') return <Buffer key={j} x={x} y={y2} label={it.label} />
         if (it.kind === 'pullup') return <PullUp key={j} x={x} y={y2} label={it.label} />
         return <text key={j} x={x} y={y2 - 6} textAnchor="middle" className="sch-note">{it.label}</text>
@@ -314,11 +314,16 @@ function Resistor({ x, y, label }: { x: number; y: number; label: string }) {
   )
 }
 
+/** The strip plan for a schematic block: by the block's partId (sequential refs like LED1), else the old ref = part id. */
+export function stripFor(strips: StripPlan[], b: SchematicBlock) {
+  return strips.find((s) => (b.partId ? s.partId === b.partId : s.partId.toUpperCase() === b.ref))
+}
+
 function Buffer({ x, y, label }: { x: number; y: number; label: string }) {
   return (
     <g>
       <polygon points={`${x - 12},${y - 12} ${x - 12},${y + 12} ${x + 12},${y}`} fill="#0f1320" stroke="#e8ecf5" strokeWidth={1.6} />
-      <text x={x} y={y - 16} textAnchor="middle" className="sch-note">U7 {label}</text>
+      <text x={x} y={y - 16} textAnchor="middle" className="sch-note">{label}</text>
       <text x={x} y={y + 24} textAnchor="middle" className="sch-note">3.3→5 V</text>
     </g>
   )

@@ -8,7 +8,7 @@ namespace HomeAutomation.Sandbox.World;
 public enum Stage { Off, Booting, Provisioning, WifiScanning, WifiConnecting, WifiFailed, Dhcp, Mdns, MqttConnecting, MqttFailed, Online }
 
 /// <summary>Everything derived from a device's design, computed once per configuration.</summary>
-public sealed record DesignCache(string Key, CircuitPlan Plan, IReadOnlyList<DesignIssue> Issues, PowerBudget Power, IReadOnlyList<DesignedEntity> Entities);
+public sealed record DesignCache(int Revision, CircuitPlan Plan, IReadOnlyList<DesignIssue> Issues, PowerBudget Power, IReadOnlyList<DesignedEntity> Entities);
 
 /// <summary>What the hub made of this device (filled by <see cref="HubProbe"/>).</summary>
 public sealed record HubView(bool Discovered, bool Online, int Capabilities, int StoredPoints, string? StoredCapability, DateTimeOffset? LastSeen, Dictionary<string, object?>? State);
@@ -30,7 +30,7 @@ public sealed class VirtualDevice : IAsyncDisposable
     private readonly HashSet<Stage> _reached = [];
     private readonly CancellationTokenSource _cts = new();
     // MQTT work the tick and the API queue for this device; sent by a pump outside the world lock.
-    private readonly Channel<Func<Task>> _outbox = Channel.CreateUnbounded<Func<Task>>(new UnboundedChannelOptions { SingleReader = true });
+    private readonly Channel<OutboxItem> _outbox = Channel.CreateUnbounded<OutboxItem>(new UnboundedChannelOptions { SingleReader = true });
     private int _queued;
     private Task? _runner;
     private Task? _pump;
@@ -39,6 +39,13 @@ public sealed class VirtualDevice : IAsyncDisposable
     private volatile string? _brownoutReason;
     private DateTimeOffset _lastTele = DateTimeOffset.MinValue;
     private volatile DesignCache? _design;
+    private int _designRevision;
+    private long _readingsAtTicks;
+
+    /// <summary>Default time budget for one piece of queued MQTT work; the work gets a token that is cancelled after it.</summary>
+    public static readonly TimeSpan WorkBudget = TimeSpan.FromSeconds(10);
+
+    private sealed record OutboxItem(Func<CancellationToken, Task> Work, TimeSpan Budget);
 
     public VirtualDevice(DeviceConfig config, SandboxWorld world)
     {
@@ -67,6 +74,18 @@ public sealed class VirtualDevice : IAsyncDisposable
     /// <summary>Last value each entity reported, by entity key (for the sandbox UI). Changed and read under the world lock.</summary>
     public Dictionary<string, object?> Readings { get; } = new();
 
+    /// <summary>True while the device isn't online: <see cref="Readings"/> then holds the last values seen, not live ones.</summary>
+    public bool ReadingsStale => Stage != Stage.Online;
+
+    /// <summary>When <see cref="Readings"/> was last updated (real time), or null before the first reading.</summary>
+    public DateTimeOffset? ReadingsAt
+    {
+        get { var t = Interlocked.Read(ref _readingsAtTicks); return t == 0 ? null : new DateTimeOffset(t, TimeSpan.Zero); }
+    }
+
+    /// <summary>Marks the design (board, parts, name, supply...) as changed so <see cref="Design"/> is recomputed.</summary>
+    public void DesignChanged() => Interlocked.Increment(ref _designRevision);
+
     /// <summary>Life-cycle stages reached since the last boot (a copy).</summary>
     public IReadOnlyList<Stage> ReachedStages()
     {
@@ -79,9 +98,9 @@ public sealed class VirtualDevice : IAsyncDisposable
         get
         {
             var c = Config;
-            var key = JsonSerializer.Serialize(new { c.Board, c.Firmware, c.Name, c.Mac, c.Parts, c.SupplyMa, c.SupplyVolts, c.SupplyKind });
+            var key = Volatile.Read(ref _designRevision);
             var cached = _design;
-            if (cached is not null && cached.Key == key) return cached;
+            if (cached is not null && cached.Revision == key) return cached;
             var plan = World.Circuit.Plan(c);
             var fresh = new DesignCache(key, plan, DeviceDesign.Validate(c, plan), DeviceDesign.Power(c, plan), DeviceDesign.Entities(c));
             _design = fresh;
@@ -93,23 +112,35 @@ public sealed class VirtualDevice : IAsyncDisposable
     private string ObjId(PartConfig p) => Design.Entities.FirstOrDefault(e => e.Part.Id == p.Id)?.ObjectId ?? p.Id;
 
     /// <summary>Queues MQTT work for this device. Droppable work (sensor values) is skipped when the broker can't keep up.</summary>
-    public void Enqueue(Func<Task> work, bool droppable = false)
+    public void Enqueue(Func<Task> work, bool droppable = false) => Enqueue(_ => work(), droppable);
+
+    /// <summary>
+    /// Queues MQTT work that honours a cancellation token. The pump waits for each piece of work to finish (it is never
+    /// abandoned while still running); the token is cancelled once <paramref name="budget"/> (default <see cref="WorkBudget"/>)
+    /// has passed or the device stops.
+    /// </summary>
+    public void Enqueue(Func<CancellationToken, Task> work, bool droppable = false, TimeSpan? budget = null)
     {
         if (droppable && Volatile.Read(ref _queued) > 256) return;
         Interlocked.Increment(ref _queued);
-        if (!_outbox.Writer.TryWrite(work)) Interlocked.Decrement(ref _queued);
+        if (!_outbox.Writer.TryWrite(new OutboxItem(work, budget ?? WorkBudget))) Interlocked.Decrement(ref _queued);
     }
+
+    /// <summary>Work items waiting to be sent (for tests and diagnostics).</summary>
+    public int QueuedWork => Volatile.Read(ref _queued);
 
     private async Task PumpAsync(CancellationToken ct)
     {
         try
         {
-            await foreach (var work in _outbox.Reader.ReadAllAsync(ct).ConfigureAwait(false))
+            await foreach (var item in _outbox.Reader.ReadAllAsync(ct).ConfigureAwait(false))
             {
                 Interlocked.Decrement(ref _queued);
-                try { await work().WaitAsync(TimeSpan.FromSeconds(10), ct).ConfigureAwait(false); }
+                using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                budget.CancelAfter(item.Budget);
+                try { await item.Work(budget.Token).ConfigureAwait(false); }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-                catch (Exception) { /* broker gone or slow: the firmware's own reconnect logic deals with it */ }
+                catch (Exception) { /* broker gone, slow or over budget: the firmware's own reconnect logic deals with it */ }
             }
         }
         catch (OperationCanceledException) { }
@@ -381,6 +412,16 @@ public sealed class VirtualDevice : IAsyncDisposable
             Firmware = null;
             try { await old.DisposeAsync().ConfigureAwait(false); } catch { /* already gone */ }
         }
+        var fw = BuildFirmware();
+        fw.Serial += Print;
+        fw.Traffic += t => _world.OnTraffic(Config.Id, t);
+        fw.ConnectionLost += () => _mqttLost = true;
+        Firmware = fw;
+    }
+
+    /// <summary>The firmware for the current configuration, not connected and with no events wired.</summary>
+    private SimulatedDevice BuildFirmware()
+    {
         SimulatedDevice fw;
         if (Config.Firmware == "tasmota")
         {
@@ -423,10 +464,7 @@ public sealed class VirtualDevice : IAsyncDisposable
             node.OutputChanged += _ => _world.Nudge();
             fw = node;
         }
-        fw.Serial += Print;
-        fw.Traffic += t => _world.OnTraffic(Config.Id, t);
-        fw.ConnectionLost += () => _mqttLost = true;
-        Firmware = fw;
+        return fw;
     }
 
     // ---------------------------------------------------------------- physics and sensors
@@ -524,10 +562,13 @@ public sealed class VirtualDevice : IAsyncDisposable
     /// </summary>
     public void Tick(HouseEnvironment env, double realSeconds, double simSeconds, DateTimeOffset now)
     {
+        // Energy is counted whenever the board is powered and running (relays keep their state while it is offline).
+        if (Config.Powered && Firmware is not null && Stage != Stage.Off)
+            Config.EnergyKwh += LoadWatts(env) / 1000 * simSeconds / 3600;
         if (Stage != Stage.Online || Firmware is null) return;
+        Interlocked.Exchange(ref _readingsAtTicks, now.UtcTicks);
         var room = env.Room(Config.RoomId);
         var load = LoadWatts(env);
-        Config.EnergyKwh += load / 1000 * simSeconds / 3600;
 
         if (Firmware is TasmotaSonoff s)
         {
@@ -556,6 +597,8 @@ public sealed class VirtualDevice : IAsyncDisposable
         var interval = _world.Options.SensorIntervalSeconds;
         foreach (var e in Design.Entities)
         {
+            // Between a re-design and the reboot into it the running firmware doesn't have the new entities yet.
+            if (!node.Has(e.ObjectId)) continue;
             switch (e.Entity.Kind)
             {
                 case EntityKind.Light:
@@ -670,8 +713,23 @@ public sealed class VirtualDevice : IAsyncDisposable
     /// <summary>Removes the retained discovery (as a re-flash or factory reset does), then reboots; in order, off the world lock.</summary>
     public void ClearDiscoveryThenReboot()
     {
-        if (Firmware is { IsConnected: true } f) Enqueue(f.ClearDiscoveryAsync);
-        Enqueue(() => { Reboot(); return Task.CompletedTask; });
+        // One work item: the reboot can't start while the old discovery is still being cleared, and always follows it.
+        Enqueue(async ct =>
+        {
+            try
+            {
+                if (Firmware is { IsConnected: true } f)
+                {
+                    await f.ClearDiscoveryAsync(ct).ConfigureAwait(false);
+                    // Like ESPHome's shutdown before a reflash: publish 'offline' and disconnect cleanly.
+                    await f.ShutdownCleanlyAsync(ct).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                Reboot();
+            }
+        }, budget: WorkBudget);
     }
 
     public Task<string?> ActAsync(string action, Dictionary<string, string>? args, HouseEnvironment env) => Task.FromResult(Act(action, args, env));
@@ -708,6 +766,7 @@ public sealed class VirtualDevice : IAsyncDisposable
                 var ssid = args?.GetValueOrDefault("ssid");
                 var password = args?.GetValueOrDefault("password");
                 if (string.IsNullOrEmpty(ssid)) return "Give the Wi-Fi network name.";
+                if (SandboxWorld.CheckText(new DeviceDraft { WifiSsid = ssid, WifiPassword = password }) is { } tooLong) return tooLong;
                 Config.WifiSsid = ssid;
                 Config.WifiPassword = password ?? "";
                 Config.Provisioned = true;
@@ -764,7 +823,11 @@ public sealed class VirtualDevice : IAsyncDisposable
             yield return $"{DateTime.Now:HH:mm:ss}.064 Project tasmota - {Config.Name} Version 14.4.1(release-tasmota)-2_7_8";
             yield break;
         }
-        var rst = reason switch { "BROWNOUT_RST" => "0xf (BROWNOUT_RST)", "SW_CPU_RESET" => "0xc (SW_CPU_RESET)", _ => "0x1 (POWERON_RESET)" };
+        var classic = b.Id == "esp32-devkit";
+        // The classic ESP32 ROM and the newer (S3/C3/C6) ROMs word the reset reasons differently.
+        var rst = classic
+            ? reason switch { "BROWNOUT_RST" => "0xf (BROWNOUT_RST)", "SW_CPU_RESET" => "0xc (SW_CPU_RESET)", _ => "0x1 (POWERON_RESET)" }
+            : reason switch { "BROWNOUT_RST" => "0xf (BROWNOUT_RST)", "SW_CPU_RESET" => "0xc (RTC_SW_CPU_RST)", _ => "0x1 (POWERON)" };
         if (b.Family == "esp8266")
         {
             yield return $" ets Jan  8 2013,rst cause:{(reason == "POWERON_RESET" ? 1 : 2)}, boot mode:(3,6)";
@@ -773,10 +836,32 @@ public sealed class VirtualDevice : IAsyncDisposable
         }
         else
         {
-            yield return "ESP-ROM:" + (b.Id == "esp32-c6" ? "esp32c6-20220919" : b.Id == "esp32-s3" ? "esp32s3-20210327" : "ets Jul 29 2019 12:21:46");
-            yield return $"rst:{rst},boot:0x8 (SPI_FAST_FLASH_BOOT)";
-            yield return "mode:DIO, clock div:1";
-            yield return "entry 0x40380a6e";
+            if (classic)
+            {
+                yield return "ets Jul 29 2019 12:21:46";
+                yield return "";
+                yield return $"rst:{rst},boot:0x13 (SPI_FAST_FLASH_BOOT)";
+                yield return "configsip: 0, SPIWP:0xee";
+                yield return "clk_drv:0x00,q_drv:0x00,d_drv:0x00,cs0_drv:0x00,hd_drv:0x00,wp_drv:0x00";
+                yield return "mode:DIO, clock div:2";
+                yield return "load:0x3fff0030,len:7104";
+                yield return "entry 0x400805cc";
+            }
+            else
+            {
+                var (rom, build, entry) = b.Id switch
+                {
+                    "esp32-c6" => ("esp32c6-20220919", "Sep 19 2022", "0x4086c410"),
+                    "esp32-c3" => ("esp32c3-api1-20210207", "Feb  7 2021", "0x403ce000"),
+                    _ => ("esp32s3-20210327", "Mar 27 2021", "0x403c98ac"),
+                };
+                yield return "ESP-ROM:" + rom;
+                yield return "Build:" + build;
+                yield return $"rst:{rst},boot:0x8 (SPI_FAST_FLASH_BOOT)";
+                yield return "SPIWP:0xee";
+                yield return "mode:DIO, clock div:1";
+                yield return $"entry {entry}";
+            }
             yield return "I (29) boot: ESP-IDF 5.3.2 2nd stage bootloader";
             yield return $"I (30) boot: chip: {b.Chip}";
             yield return "I (61) boot: Loaded app from partition at offset 0x10000";
@@ -796,6 +881,18 @@ public sealed class VirtualDevice : IAsyncDisposable
             yield return $"[{Clock}][C][i2c.idf:068]: Setting up I2C bus... SDA {i2c.Pins.GetValueOrDefault("sda")} SCL {i2c.Pins.GetValueOrDefault("scl")}";
             foreach (var p in Config.Parts)
                 if (Catalog.Part(p.Part)?.I2cAddress is { } a) yield return $"[{Clock}][C][i2c.idf:089]: Found i2c device at address 0x{a:X2}";
+        }
+        if (Config.Firmware == "esphome")
+        {
+            var buses = Config.Parts.Where(p => Catalog.Part(p.Part)?.Interface == PartInterface.OneWire).GroupBy(p => p.Pins.GetValueOrDefault("data") ?? "?");
+            foreach (var bus in buses)
+            {
+                yield return $"[{Clock}][C][gpio.one_wire:020]: GPIO 1-wire bus:";
+                yield return $"[{Clock}][C][gpio.one_wire:021]:   Pin: {bus.Key}";
+                yield return $"[{Clock}][C][gpio.one_wire:080]:   Found devices:";
+                foreach (var p in bus)
+                    yield return $"[{Clock}][C][gpio.one_wire:082]:     {DeviceDesign.OneWireHex(DeviceDesign.OneWireAddress(Config, p))} (DS18B20)";
+            }
         }
         foreach (var issue in Design.Issues.Where(i => i.Level == "error"))
             yield return Config.Firmware == "pi-agent"
@@ -954,14 +1051,63 @@ public sealed class VirtualDevice : IAsyncDisposable
     }
 
     private int _disposed;
+    private int _lifeStopped;
+
+    /// <summary>Stops the life cycle and the MQTT pump (waiting for both) but keeps the firmware and its broker session.</summary>
+    public async Task StopLifeAsync()
+    {
+        if (Interlocked.Exchange(ref _lifeStopped, 1) == 1) return;
+        try { _cts.Cancel(); } catch (ObjectDisposedException) { return; }
+        _outbox.Writer.TryComplete();
+        if (_runner is not null) { try { await _runner.ConfigureAwait(false); } catch { } }
+        if (_pump is not null) { try { await _pump.ConfigureAwait(false); } catch { } }
+    }
+
+    /// <summary>
+    /// Deleting the device: stops it, removes everything it left retained on the broker (discovery, state and availability)
+    /// so the hub keeps no ghost, then disposes it. Uses its own session when connected, otherwise a short-lived client.
+    /// </summary>
+    public async Task RetireAsync(TimeSpan budget)
+    {
+        await StopLifeAsync().ConfigureAwait(false);
+        using var cts = new CancellationTokenSource(budget);
+        var fw = Firmware;
+        SimulatedDevice? scratch = null;
+        try
+        {
+            scratch = fw is null ? BuildFirmware() : null;
+            var source = fw ?? scratch!;
+            var topics = source.RetainedTopics.ToList();
+            var cleared = false;
+            if (fw is { IsConnected: true })
+            {
+                try
+                {
+                    await fw.ClearRetainedAsync(topics, cts.Token).ConfigureAwait(false);
+                    await fw.DisconnectQuietlyAsync().ConfigureAwait(false); // no last-will: it would re-create the availability topic
+                    cleared = true;
+                }
+                catch (Exception) when (!cts.IsCancellationRequested) { /* fall back to a temporary client */ }
+            }
+            if (!cleared)
+            {
+                if (fw is not null) { try { await fw.PowerCutAsync().ConfigureAwait(false); } catch { } }
+                await SimulatedDevice.ClearRetainedWithTemporaryClientAsync(_world.Options.MqttHost, _world.Options.MqttPort,
+                    source.ClientId + "-retire", topics, cts.Token).ConfigureAwait(false);
+            }
+        }
+        catch (Exception) { /* broker unreachable: nothing more we can do */ }
+        finally
+        {
+            if (scratch is not null) { try { await scratch.DisposeAsync().ConfigureAwait(false); } catch { } }
+            await DisposeAsync().ConfigureAwait(false);
+        }
+    }
 
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _disposed, 1) == 1) return;
-        _cts.Cancel();
-        _outbox.Writer.TryComplete();
-        if (_runner is not null) { try { await _runner.ConfigureAwait(false); } catch { } }
-        if (_pump is not null) { try { await _pump.ConfigureAwait(false); } catch { } }
+        await StopLifeAsync().ConfigureAwait(false);
         await ShutdownAsync(powerCut: false).ConfigureAwait(false);
         _cts.Dispose();
     }

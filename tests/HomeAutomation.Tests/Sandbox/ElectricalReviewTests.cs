@@ -43,9 +43,13 @@ public class ElectricalReviewTests
     {
         Assert.Contains("15 A", Catalog.Board("sonoff-pow")!.Summary);
         var geyser = new DeviceConfig { Id = "g", Name = "Geyser", RoomId = "r", Mac = "DC4F22000001", Board = "sonoff-pow", Firmware = "tasmota", Parts = DefaultWorld.ProductParts("sonoff-pow"), SupplyKind = "mains", SupplyVolts = 230 };
+        // The default POW geyser switches a contactor: no contact overload.
+        Assert.DoesNotContain(Issues(geyser), i => i.Level == "error");
+        geyser.Parts[0].Options.Remove("viaContactor");
         var issues = Issues(geyser);
-        Assert.DoesNotContain(issues, i => i.Level == "error");
-        Assert.Contains(issues, i => i.Message.Contains("POW Elite"));
+        // 3 kW = 13 A resistive: over 50 % of the POW's 15 A relay, so it must drive a contactor (in the DB).
+        Assert.Contains(issues, i => i.Level == "error" && i.Message.Contains("contactor") && i.Message.Contains("DB"));
+        Assert.Contains(issues, i => i.Message.Contains("POW Elite") && i.Message.Contains("double-pole isolator"));
         geyser.Parts[0].Options["loadWatts"] = 4000;
         Assert.Contains(Issues(geyser), i => i.Level == "error" && i.Message.Contains("3500 W"));
     }
@@ -83,13 +87,13 @@ public class ElectricalReviewTests
 
         // A 5 V strip on 12 V: 9 A needs several XL4016s, never one undersized module or a DDR-120B (18-36 V in).
         var big = Circuit.Plan(Device("esp32-s3", "psu", 12, 12500, P("strip", "ws2812b", "data", "GPIO16", ("leds", 150))));
-        var buck = Assert.Single(big.Bom, b => b.Ref == "U2");
+        var buck = Assert.Single(big.Bom, b => b.Category == "power" && b.Added && b.Spec.Contains("to 5 V"));
         Assert.DoesNotContain("DDR-120B", buck.Name);
         Assert.True(buck.Qty > 1 || buck.Name.Contains("DDR-60G"), $"{buck.Qty} x {buck.Name}");
 
         // 24 V to a 7.5 A WS2815 strip: the 18-36 V DDR-120B-12 is right here.
         var din = Circuit.Plan(Device("esp32-c6", "psu", 24, 14600, P("strip", "ws2815", "data", "GPIO18", ("leds", 300))));
-        Assert.Contains(din.Bom, b => b.Ref == "U4" && b.Name.Contains("DDR-120B-12"));
+        Assert.Contains(din.Bom, b => b.Spec.Contains("to 12 V") && b.Name.Contains("DDR-120B-12"));
     }
 
     [Fact]
@@ -135,11 +139,21 @@ public class ElectricalReviewTests
         var y1 = DeviceDesign.FirmwareConfig(d1, new NetworkConfig());
         Assert.Contains("type: esp8266_uart", y1);
         Assert.DoesNotContain("attenuation", y1);
-        Assert.Contains(Issues(Device("esp8266-d1mini", "usb", 5, 2000, P("strip", "ws2812b", "data", "GPIO4"))), i => i.Level == "error" && i.Message.Contains("GPIO2"));
+        // Other pins work with bit-bang (flickers with Wi-Fi busy): a warning, not an error.
+        var bitBang = Device("esp8266-d1mini", "usb", 5, 2000, P("strip", "ws2812b", "data", "GPIO4"));
+        Assert.Contains(Issues(bitBang), i => i.Level == "warning" && i.Message.Contains("GPIO2") && i.Message.Contains("bit-bang"));
+        Assert.DoesNotContain(Issues(bitBang), i => i.Level == "error");
+        Assert.Contains("type: bit_bang", DeviceDesign.FirmwareConfig(bitBang, new NetworkConfig()));
 
         var ow = Device("esp8266-d1mini", "usb", 5, 1000, P("a", "ds18b20", "data", "GPIO4"), P("b", "ds18b20", "data", "GPIO4"));
         var y2 = DeviceDesign.FirmwareConfig(ow, new NetworkConfig());
-        Assert.Equal(2, y2.Split("address: 0x0000000000000000").Length - 1);
+        Assert.DoesNotContain("0x0000000000000000", y2);
+        var addrA = DeviceDesign.OneWireHex(DeviceDesign.OneWireAddress(ow, ow.Parts[0]));
+        var addrB = DeviceDesign.OneWireHex(DeviceDesign.OneWireAddress(ow, ow.Parts[1]));
+        Assert.NotEqual(addrA, addrB);
+        Assert.EndsWith("28", addrA); // family code 0x28 in the low byte, as ESPHome prints it
+        Assert.Contains($"address: {addrA}", y2);
+        Assert.Contains($"address: {addrB}", y2);
 
         // Names in the YAML are the entity names, so ESPHome derives the object ids the simulator used.
         var named = Device("esp32-c6", "usb", 5, 1000, P("light_level", "bh1750", "sda", "GPIO6"));

@@ -4,7 +4,7 @@ import type { FeedEntry, MqttPacket, WorldView } from './types'
 const SERIAL_CAP = 1500
 const PACKET_CAP = 400
 
-export interface Packet extends MqttPacket { deviceId: string; seq: number }
+export interface Packet extends MqttPacket { deviceId: string; seq: number; simAt?: string | null }
 
 export interface Live {
   world: WorldView | null
@@ -23,7 +23,7 @@ export function applyFeed(serial: Record<string, string[]>, packets: Packet[], f
       buf.push(f.line)
       if (buf.length > SERIAL_CAP) buf.splice(0, buf.length - SERIAL_CAP)
     } else if (f.kind === 'mqtt' && f.packet) {
-      packets.push({ ...f.packet, deviceId: f.deviceId, seq: f.seq })
+      packets.push({ ...f.packet, deviceId: f.deviceId, seq: f.seq, ...(f.simAt ? { simAt: f.simAt } : {}) })
     }
   }
   if (packets.length > PACKET_CAP) packets.splice(0, packets.length - PACKET_CAP)

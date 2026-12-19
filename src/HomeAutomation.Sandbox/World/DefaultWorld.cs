@@ -137,7 +137,8 @@ public static class DefaultWorld
     /// <summary>The fixed hardware inside each Sonoff.</summary>
     public static List<PartConfig> ProductParts(string board) => board switch
     {
-        "sonoff-pow" => [new() { Id = "relay", Part = "relay", Name = "Geyser Element", Drives = "geyser", Options = new() { ["loadWatts"] = 3000 } }],
+        // A 3 kW element (13 A) is too much for the POW's relay: it switches a contactor in the DB that carries the element.
+        "sonoff-pow" => [new() { Id = "relay", Part = "relay", Name = "Geyser Element", Drives = "geyser", Options = new() { ["loadWatts"] = 3000, ["viaContactor"] = 1 } }],
         "sonoff-dual" =>
         [
             new() { Id = "relay1", Part = "relay", Name = "Garden Lights", Drives = "light", Options = new() { ["loadWatts"] = 80, ["lampLux"] = 40 } },

@@ -13,11 +13,12 @@ public sealed record StripPlan(
     string PartId, string Name, string Chip, double Volts, int Leds, double LengthM, double PeakA,
     double DropUnfedV, int Feeds, int RecommendedFeeds, double EndVolts, double MinVolts, IReadOnlyList<double> FeedAtM,
     string FeedWire, double FeedWireDropV, string Fuse, int Psus, double? BrightnessCapPct, string Data, string DataFix,
-    double OhmPerM = Circuit.DefaultStripOhmPerM);
+    double OhmPerM = Circuit.DefaultStripOhmPerM, bool Workable = true);
 
 public sealed record SchematicRail(string Id, string Label, double Volts, string Color);
 public sealed record SchematicPin(string Name, string Net, string Kind); // kind: power, gnd, signal, out
-public sealed record SchematicBlock(string Ref, string Title, string Subtitle, string Kind, int Column, IReadOnlyList<SchematicPin> Pins, string? Part = null);
+/// <summary>A schematic block. <see cref="Part"/> is the catalogue part id, <see cref="PartId"/> the part's id on the device.</summary>
+public sealed record SchematicBlock(string Ref, string Title, string Subtitle, string Kind, int Column, IReadOnlyList<SchematicPin> Pins, string? Part = null, string? PartId = null);
 public sealed record SchematicInline(string Kind, string Label);
 public sealed record SchematicLink(string FromRef, string FromPin, string ToRef, string ToPin, string Net, string Kind, IReadOnlyList<SchematicInline> Inline, string? Note = null);
 public sealed record Schematic(IReadOnlyList<SchematicRail> Rails, IReadOnlyList<SchematicBlock> Blocks, IReadOnlyList<SchematicLink> Links);
@@ -51,8 +52,28 @@ public static class Circuit
 
     public const string MainsSafety =
         "Mains (230 V AC) is switched here: use a closed, earthed enclosure, keep at least 6 mm creepage/clearance between 230 V and " +
-        "the low-voltage side, earth any metal, and keep the ESP isolated from mains (no shared ground). In South Africa fixed wiring " +
-        "must be done by a registered electrician, who issues a Certificate of Compliance (CoC).";
+        "the low-voltage side, and earth any metal. In South Africa fixed wiring must be done by a registered person (SANS 10142-1), " +
+        "who issues a Certificate of Compliance (CoC).";
+
+    private const string IsolationNote = " Keep the ESP's low-voltage side isolated from mains (no shared ground).";
+
+    /// <summary>The HLW8012 measures mains directly, so its whole low-voltage side sits at mains potential.</summary>
+    public const string PowerMeterDanger =
+        "DANGER: with an HLW8012 power meter the ESP, its 3.3 V/5 V rails and every GPIO are at MAINS POTENTIAL (the chip's ground " +
+        "is tied to neutral/live through its shunt). Isolation is impossible here. Never connect USB, a serial adapter or a laptop " +
+        "while it is on mains; flash it unplugged from mains (or through an isolated USB adapter). Use a non-isolated supply only " +
+        "inside a closed, touch-proof enclosure with no exposed metal or connectors.";
+
+    /// <summary>Formats a current the way the UI does: mA below 0.1 A, two decimals below 10 A, one decimal above.</summary>
+    public static string Amps(double a) => a < 0.1 ? $"{F(a * 1000, "0")} mA" : a < 10 ? $"{F(a, "0.00")} A" : $"{F(a, "0.0")} A";
+
+    /// <summary>Metric cross-section next to AWG (as sold in South Africa).</summary>
+    public static string Mm2(int awg) => awg switch
+    {
+        26 => "0.14 mm²", 24 => "0.25 mm²", 22 => "0.35/0.5 mm²", 20 => "0.5 mm²", 18 => "0.75/1.0 mm²", 16 => "1.5 mm²", 14 => "2.5 mm²", 12 => "4 mm²", _ => "",
+    };
+
+    private static string Gauge(int awg) => $"{awg} AWG ({Mm2(awg)})";
 
     /// <summary>Supplies the builder offers (Mean Well LRS series for DC, HLK for in-wall mains, 18650 cell).</summary>
     public static readonly IReadOnlyList<SupplyOption> Supplies =
@@ -83,14 +104,18 @@ public static class Circuit
         (26, 0.5, 0.134), (24, 1, 0.084), (22, 2, 0.053), (20, 3, 0.033), (18, 5, 0.021), (16, 8, 0.013), (14, 12, 0.0083), (12, 18, 0.0052),
     ];
 
-    private static readonly double[] FuseSizes = [0.5, 1, 2, 3, 5, 7.5, 10, 15, 20, 25, 30];
+    private static readonly double[] FuseSizes = [0.5, 1, 2, 3, 4, 5, 7.5, 10, 15, 20, 25, 30];
+
+    /// <summary>Blade (ATO) fuses start at 1 A; below that a 5x20 mm glass fuse is the standard part.</summary>
+    private static string FuseKind(double a) => a < 1 ? "5x20 mm glass fuse + holder" : "Inline blade fuse + holder";
 
     /// <summary>A DC-DC step-down converter with its realistic continuous rating.</summary>
     public sealed record Converter(string Name, double MaxA, double MinVin, double MaxVin, double Vout, string Note);
 
     private static readonly Converter[] BuckModules =
     [
-        new("MP1584EN buck module", 1.5, 6.5, 28, 0, "1.5 A continuous (3 A peak), 28 V absolute maximum input"),
+        // 28 V is the absolute maximum: keep the input at or below 20 V for margin against spikes.
+        new("MP1584EN buck module", 1.5, 6.5, 20, 0, "1.5 A continuous (3 A peak), up to 20 V in (28 V absolute maximum)"),
         new("LM2596S buck module", 2, 7, 40, 0, "2 A continuous without a heatsink"),
         new("XL4015 buck module", 3, 8, 36, 0, "3 A continuous (5 A only with a heatsink and airflow)"),
         new("XL4016 buck module", 5, 8, 40, 0, "5 A continuous with its heatsink fitted"),
@@ -98,9 +123,9 @@ public static class Circuit
 
     private static readonly Converter[] DinConverters =
     [
-        new("Mean Well DDR-60G-5 (DIN-rail DC-DC)", 6.5, 9, 36, 5, "9-36 V in, 5 V 6.5 A"),
-        new("Mean Well DDR-60G-12 (DIN-rail DC-DC)", 5, 18, 36, 12, "18-36 V in for a 12 V output, 12 V 5 A"),
-        new("Mean Well DDR-120B-12 (DIN-rail DC-DC)", 10, 18, 36, 12, "18-36 V in, 12 V 10 A"),
+        new("Mean Well DDR-60G-5 (DIN-rail DC-DC)", 10.8, 9, 36, 5, "9-36 V in, 5 V 10.8 A"),
+        new("Mean Well DDR-60G-12 (DIN-rail DC-DC)", 5, 9, 36, 12, "9-36 V in, 12 V 5 A"),
+        new("Mean Well DDR-120B-12 (DIN-rail DC-DC)", 10, 16.8, 33.6, 12, "16.8-33.6 V in, 12 V 10 A"),
     ];
 
     /// <summary>
@@ -138,10 +163,20 @@ public static class Circuit
     private static void MainsChecks(DeviceConfig d, BoardSpec board, List<(PartConfig Part, PartSpec Spec)> parts, List<DesignIssue> issues)
     {
         var relays = parts.Where(x => x.Spec.Interface == PartInterface.Relay).ToList();
-        if (relays.Count > 0 || parts.Any(x => x.Spec.Interface == PartInterface.PowerMeter))
-            issues.Add(new("warning", MainsSafety));
+        var meter = parts.Any(x => x.Spec.Interface == PartInterface.PowerMeter);
+        // One mains warning for the whole build (relays, power meter and an HLK-PM01 supply).
+        if (relays.Count > 0 || meter || d.SupplyKind == "mains")
+        {
+            var text = MainsSafety + (meter ? "" : IsolationNote);
+            if (d.SupplyKind == "mains") text += " The HLK-PM01 needs its input fused (T 500 mA) and the varistor across L/N.";
+            issues.Add(new("warning", text));
+        }
+        if (meter) issues.Add(new("error", PowerMeterDanger));
         foreach (var (p, s) in relays)
         {
+            if (RelayNeedsDriver(board))
+                issues.Add(new("warning", RelayDriverAdvice(p.Name), p.Id));
+            if (ViaContactor(p)) continue;
             var watts = Math.Max(0, DeviceDesign.Option(p, s, "loadWatts", 60));
             var amps = watts / MainsVolts;
             var rating = Math.Max(0.1, DeviceDesign.Option(p, s, "ratingA", 10));
@@ -152,27 +187,60 @@ public static class Circuit
                 issues.Add(new("error",
                     $"{p.Name}: {F(watts, "0")} W is {F(amps, "0.0")} A at 230 V, more than {(resistive ? "50" : "25")}% of the relay's {F(rating, "0.#")} A contact rating " +
                     $"({F(limit, "0.0#")} A) for a {(resistive ? "resistive" : "motor, inductive or LED-driver")} load. " +
-                    (resistive ? "Let the relay drive a contactor (e.g. a 25 A 2-pole DIN-rail contactor with a 230 V coil) that switches the load."
+                    (resistive ? "Let the relay drive a contactor (e.g. a 25 A 2-pole DIN-rail contactor with a 230 V coil, installed in the DB) that switches the load." + (drives == "geyser" ? GeyserContactorNote : "")
                                : "Use a relay rated for the inrush current, or let this relay drive a contactor."), p.Id));
             else if (resistive && watts >= 1000)
-                issues.Add(new("warning", $"{p.Name}: for a geyser or heater, switch the element with a contactor driven by this relay; a small relay's contacts wear out under {F(amps, "0.0")} A.", p.Id));
-            if (board.Family is "esp32" or "esp8266" or "rpi")
-                issues.Add(new("warning", $"{p.Name}: a 5 V relay module may not switch reliably from 3.3 V GPIO. Use a 3.3 V-trigger module, power its opto-coupler from 3.3 V with the JD-VCC jumper removed (coil on 5 V), or drive it through an NPN transistor / logic-level MOSFET with a 1N4148 flyback diode.", p.Id));
+                issues.Add(new("warning", $"{p.Name}: for a geyser or heater, switch the element with a contactor driven by this relay; a small relay's contacts wear out under {Amps(amps)}.", p.Id));
         }
     }
+
+    /// <summary>Option viaContactor = 1: the relay drives a contactor coil rather than the load itself.</summary>
+    public static bool ViaContactor(PartConfig p) => p.Options.GetValueOrDefault("viaContactor") >= 0.5;
+
+    private const string GeyserContactorNote =
+        " For a geyser the contactor goes in the DB on the geyser circuit; keep the geyser's own thermostat and its double-pole isolator in series.";
+
+    /// <summary>3.3 V GPIO can't reliably drive a 5 V opto relay module wired the usual way.</summary>
+    public static bool RelayNeedsDriver(BoardSpec board) => board.Family is "esp32" or "esp8266" or "rpi";
+
+    public static string RelayDriverAdvice(string name) =>
+        $"{name}: an active-low opto relay module with VCC on 5 V doesn't release from a 3.3 V GPIO: a 3.3 V 'high' still leaves about " +
+        "1.7 V across the opto's LED, so the relay stays on. Remove the JD-VCC jumper and power VCC (opto side) from 3.3 V and JD-VCC (coil) " +
+        "from 5 V, as the schematic shows; or use a 3.3 V-trigger module; or drive the coil through an NPN transistor / logic-level MOSFET " +
+        "with a 1N4148 flyback diode (in the BOM as an option).";
 
     private static void ProductChecks(DeviceConfig d, BoardSpec board, List<DesignIssue> issues)
     {
         if (board.RelayRatingA <= 0) return;
         issues.Add(new("warning", MainsSafety));
-        var total = d.Parts.Sum(p => Math.Max(0, DeviceDesign.Option(p, Catalog.Part(p.Part) ?? Catalog.Parts[0], "loadWatts", 60)));
+        // A relay that only switches a contactor's coil carries a few tens of mA, whatever the load.
+        var total = d.Parts.Where(p => !ViaContactor(p)).Sum(p => Math.Max(0, DeviceDesign.Option(p, Catalog.Part(p.Part) ?? Catalog.Parts[0], "loadWatts", 60)));
         var amps = total / MainsVolts;
+        // The same contact derating as a relay module: 25 % for motors and LED drivers (inrush), 50 % for resistive loads.
+        foreach (var p in d.Parts)
+        {
+            if (ViaContactor(p))
+            {
+                issues.Add(new("info", $"{p.Name}: the {board.Name} switches a contactor's coil (installed in the DB), and the contactor carries the {F(DeviceDesign.Option(p, Catalog.Part(p.Part), "loadWatts", 60), "0")} W load." + (p.Drives == "geyser" ? GeyserContactorNote : ""), p.Id));
+                continue;
+            }
+            var w = Math.Max(0, DeviceDesign.Option(p, Catalog.Part(p.Part) ?? Catalog.Parts[0], "loadWatts", 60));
+            var a = w / MainsVolts;
+            var resistive = p.Drives is "heater" or "geyser";
+            var limit = board.RelayRatingA * (resistive ? 0.5 : 0.25);
+            if (a > limit)
+                issues.Add(new("error",
+                    $"{p.Name}: {F(w, "0")} W is {Amps(a)} at 230 V, more than {(resistive ? "50" : "25")}% of the {board.Name}'s {F(board.RelayRatingA, "0")} A relay " +
+                    $"({Amps(limit)}) for a {(resistive ? "resistive" : "motor, inductive or LED-driver")} load. " +
+                    (resistive ? $"Let the {board.Name} drive a contactor (installed in the DB) that switches the load." + (p.Drives == "geyser" ? GeyserContactorNote : "")
+                               : $"Let the {board.Name} drive a contactor rated for the inrush current."), p.Id));
+        }
         if (total > board.MaxLoadWatts || amps > board.RelayRatingA)
             issues.Add(new("error", $"{F(total, "0")} W ({F(amps, "0.0")} A) is more than the {board.Name} is rated for ({F(board.RelayRatingA, "0")} A, {F(board.MaxLoadWatts, "0")} W)."));
         else if (amps > board.RelayRatingA * ContinuousDerating)
             issues.Add(new("warning", $"{F(total, "0")} W ({F(amps, "0.0")} A) is more than 80% of the {board.Name}'s {F(board.RelayRatingA, "0")} A rating for a continuous load: its relay and terminals run hot."));
-        if (d.Parts.Any(p => p.Drives == "geyser"))
-            issues.Add(new("warning", $"A typical 3-4 kW South African geyser draws 13-17 A. Use a 20 A+ device (e.g. Sonoff POW Elite 20A) or let the {board.Name} drive a contactor that switches the element."));
+        if (d.Parts.Any(p => p.Drives == "geyser" && !ViaContactor(p)))
+            issues.Add(new("warning", $"A typical 3-4 kW South African geyser draws 13-17 A. Use a 20 A+ device (e.g. Sonoff POW Elite 20A) or let the {board.Name} drive a contactor that switches the element." + GeyserContactorNote));
     }
 
     // ------------------------------------------------------------ planning
@@ -188,7 +256,9 @@ public static class Circuit
         var links = new List<SchematicLink>();
         var srails = new List<SchematicRail>();
         string? runtime = null;
-        int nR = 1, nC = 1, nF = 1, nW = 1, nK = 1;
+        // Reference designators numbered in order per prefix (U1 is always the controller).
+        var refs = new RefCounter();
+        refs.Next("U");
 
         if (board.IsProduct)
         {
@@ -199,8 +269,9 @@ public static class Circuit
             foreach (var p in d.Parts)
             {
                 var load = DeviceDesign.Option(p, Catalog.Part(p.Part) ?? Catalog.Parts[0], "loadWatts", 60);
-                blocks.Add(new SchematicBlock(p.Id.ToUpperInvariant(), p.Name, $"{p.Drives ?? "load"}, {F(load, "0")} W", "load", 2, [new("L", "switched", "signal")], p.Part));
-                links.Add(new SchematicLink("U1", "L out", p.Id.ToUpperInvariant(), "L", "switched", "power", []));
+                var loadRef = refs.Next("LOAD");
+                blocks.Add(new SchematicBlock(loadRef, p.Name, $"{p.Drives ?? "load"}, {F(load, "0")} W", "load", 2, [new("L", "switched", "signal")], p.Part, p.Id));
+                links.Add(new SchematicLink("U1", "L out", loadRef, "L", "switched", "power", []));
             }
             ProductChecks(d, board, issues);
             return new CircuitPlan("Mains 230 V (built in)", [internalRail], bom, [], issues, new Schematic(srails, blocks, links), null);
@@ -256,12 +327,11 @@ public static class Circuit
         if (supply.Kind == "mains")
         {
             srails.Add(new SchematicRail("mains", "230 V AC", 230, "#ff8a5c"));
-            bom.Add(new BomItem($"F{nF++}", "protection", "Slow-blow fuse", "T 500 mA, 250 V", 1, "Protects the mains side of the HLK-PM01.", true));
-            bom.Add(new BomItem("RV1", "protection", "Varistor", "10D561K", 1, "Clamps mains spikes before the HLK-PM01.", true));
-            issues.Add(new("warning", "HLK-PM01 on mains: fuse its input, keep 6 mm between 230 V and low-voltage tracks, use a closed enclosure, and in South Africa have a registered electrician connect it to the fixed wiring (CoC)."));
+            bom.Add(new BomItem(refs.Next("F"), "protection", "Slow-blow 5x20 mm glass fuse + holder", "T 500 mA, 250 V", 1, "Protects the mains side of the HLK-PM01.", true));
+            bom.Add(new BomItem(refs.Next("RV"), "protection", "Varistor", "10D561K", 1, "Clamps mains spikes before the HLK-PM01.", true));
         }
         if (battery)
-            bom.Add(new BomItem("U3", "power", "TP4056 charger with protection", "1 A Li-ion charger, DW01 protection (trips at about 3 A)", 1, "Charges the 18650 safely over USB and cuts off on over-current or a flat cell.", true));
+            bom.Add(new BomItem(refs.Next("U"), "power", "TP4056 charger with protection", "1 A Li-ion charger, DW01 protection (trips at about 3 A)", 1, "Charges the 18650 safely over USB and cuts off on over-current or a flat cell.", true));
         MainsChecks(d, board, parts, issues);
 
         // ---- 12 V rail
@@ -272,9 +342,10 @@ public static class Circuit
             else if (srcV > 12.5 && PickBuck(l12Peak, srcV, 12) is { } c12)
             {
                 var (conv, qty) = c12;
-                bom.Add(new BomItem("U4", "power", conv.Name, $"{F(srcV, "0")} V to 12 V, {F(conv.MaxA, "0.#")} A ({conv.Note})", qty,
+                var u12 = refs.Next("U");
+                bom.Add(new BomItem(u12, "power", conv.Name, $"{F(srcV, "0")} V to 12 V, {F(conv.MaxA, "0.#")} A ({conv.Note})", qty,
                     $"The 12 V strip{(loads12.Count > 1 ? "s need" : " needs")} 12 V; your supply is {F(srcV, "0")} V." + (qty > 1 ? $" {qty} converters, each feeding its own strip section: never join their outputs." : ""), true));
-                rails.Add(new Rail("12v", "12 V", 12, conv.Name, "U4", conv.MaxA * qty, 0, 0, loads12, "src"));
+                rails.Add(new Rail("12v", "12 V", 12, conv.Name, u12, conv.MaxA * qty, 0, 0, loads12, "src"));
             }
             else
             {
@@ -287,6 +358,7 @@ public static class Circuit
 
         // ---- 5 V rail (board VIN, 5 V parts, 5 V strips)
         var need5 = boardOn5 || l5Peak > 0;
+        var rail5Error = false;
         if (need5)
         {
             var peak5 = l5Peak + (boardOn5 ? boardPeak + l33Peak : 0);
@@ -300,15 +372,15 @@ public static class Circuit
                 if (PickBuck(peak5, srcV, 5) is { } c5)
                 {
                     var (conv, qty) = c5;
-                    bom.Add(new BomItem("U2", "power", conv.Name, $"{F(srcV, "0")} V to 5 V, {F(conv.MaxA, "0.#")} A ({conv.Note})", qty,
+                    var u5 = refs.Next("U");
+                    bom.Add(new BomItem(u5, "power", conv.Name, $"{F(srcV, "0")} V to 5 V, {F(conv.MaxA, "0.#")} A ({conv.Note})", qty,
                         $"Steps your {F(srcV, "0")} V supply down to 5 V for the {board.Name}{(loads5.Count > 0 ? " and " + Join(loads5) : "")}. Set it to 5.0 V with a multimeter BEFORE connecting the board." +
                         (qty > 1 ? $" {qty} converters, each feeding its own strip section (the first also feeds the board): never join their outputs." : ""), true));
-                    rails.Add(new Rail("5v", "5 V", 5, conv.Name, "U2", conv.MaxA * qty, peak5, 0, loadsAll5, "src"));
-                    if (conv.Name.StartsWith("MP1584", StringComparison.Ordinal) && srcV > 20)
-                        issues.Add(new("warning", $"The MP1584 is rated 28 V absolute maximum: a {F(srcV, "0")} V supply leaves little margin for spikes. An LM2596 or XL4015 module is safer."));
+                    rails.Add(new Rail("5v", "5 V", 5, conv.Name, u5, conv.MaxA * qty, peak5, 0, loadsAll5, "src"));
                 }
                 else
                 {
+                    rail5Error = true;
                     issues.Add(new("error", $"No step-down converter sensibly delivers {F(peak5, "0.0")} A at 5 V from {F(srcV, "0")} V. Power the 5 V strip from its own 5 V PSU (common GND) and use a small buck only for the board."));
                     rails.Add(new Rail("5v", "5 V (missing)", 5, "no 5 V source", "", 0, peak5, 0, loadsAll5, null));
                 }
@@ -316,12 +388,14 @@ public static class Circuit
             }
             else if (battery)
             {
-                bom.Add(new BomItem("U5", "power", "MT3608 boost module", "3.7 V to 5 V, 1 A (2 A switch)", 1, $"Boosts the cell to 5 V for {Join(loads5)}.", true));
-                rails.Add(new Rail("5v", "5 V", 5, "MT3608 boost", "U5", 0.8, l5Peak, 0, loads5, "src"));
+                var boost = refs.Next("U");
+                bom.Add(new BomItem(boost, "power", "MT3608 boost module", "3.7 V to 5 V, 1 A (2 A switch)", 1, $"Boosts the cell to 5 V for {Join(loads5)}.", true));
+                rails.Add(new Rail("5v", "5 V", 5, "MT3608 boost", boost, 0.8, l5Peak, 0, loads5, "src"));
                 if (l5Peak > 0.8) issues.Add(new("error", "Running 5 V loads this big from one 18650 cell won't work. Use a mains supply."));
             }
             else
             {
+                rail5Error = true;
                 issues.Add(new("error", $"A {F(srcV, "0.#")} V supply is too low for the 5 V loads."));
                 rails.Add(new Rail("5v", "5 V (missing)", 5, "no 5 V source", "", 0, peak5, 0, loadsAll5, null));
             }
@@ -330,8 +404,9 @@ public static class Circuit
         // ---- 3.3 V rail
         if (battery)
         {
-            bom.Add(new BomItem("U6", "power", "RT9080-33 LDO", "3.3 V 600 mA, 2 uA quiescent", 1, "Regulates the cell (3.0 to 4.2 V) to 3.3 V on the 3V3 pin. Bypasses the board's USB regulator.", true));
-            rails.Add(new Rail("3v3", "3.3 V", 3.3, "RT9080-33 LDO", "U6", 0.6, boardPeak + l33Peak, boardIdle + l33Idle, [$"{board.Name} (3V3)", .. loads33], "src"));
+            var ldo = refs.Next("U");
+            bom.Add(new BomItem(ldo, "power", "RT9080-33 LDO", "3.3 V 600 mA, 2 uA quiescent", 1, "Regulates the cell (3.0 to 4.2 V) to 3.3 V on the 3V3 pin. Bypasses the board's USB regulator.", true));
+            rails.Add(new Rail("3v3", "3.3 V", 3.3, "RT9080-33 LDO", ldo, 0.6, boardPeak + l33Peak, boardIdle + l33Idle, [$"{board.Name} (3V3)", .. loads33], "src"));
             // Average draw at the cell: 3.3 V loads pass straight through the LDO; 5 V loads through the boost.
             var avgMa = (boardIdle + l33Idle) * 1000 + l5Idle * 1000 * 5 / (3.7 * 0.85);
             // Only about 80 % of the rated capacity is usable before the LDO drops out, less again when cold or aged.
@@ -356,19 +431,28 @@ public static class Circuit
             var recommended = 1;
             while (recommended < 64 && DropFor(peakA, ohmPerM, lengthM, recommended) > maxDrop) recommended++;
             var chosen = (int)Math.Clamp(DeviceDesign.Option(p, s, "feeds", 0), 0, 64);
-            var feeds = chosen <= 0 ? recommended : chosen;
+            // At most one feed point per LED: more is physically meaningless.
+            var feeds = Math.Min(chosen <= 0 ? recommended : chosen, leds);
+            recommended = Math.Min(recommended, leds);
             var drop = DropFor(peakA, ohmPerM, lengthM, feeds);
             var segA = peakA / feeds;
             // Each section is fed at its centre; the feed wire runs from the PSU (at the strip's start) to that point.
-            var feedAt = Enumerable.Range(0, feeds).Select(i => Math.Round((i + 0.5) * lengthM / feeds, 2)).ToList();
+            var feedAt = Enumerable.Range(0, feeds).Select(i => Math.Min(lengthM, Math.Round((i + 0.5) * lengthM / feeds, 2))).ToList();
             var feedBase = Math.Clamp(DeviceDesign.Option(p, s, "feedWireM", 1), 0.1, 50);
             var feedLens = feedAt.Select(x => feedBase + x).ToList();
             var longest = feedLens.Max();
             // Fuse first (protects the wire), then a wire that can carry the fuse's rating.
             var fuseNeed = segA * 1.25;
             var fuse = FuseSizes.FirstOrDefault(f => f >= fuseNeed, 0);
-            var (awg, wireDrop, dropOk) = fuse > 0 ? PickWire(segA, fuse, longest, v * 0.03) : (0, segA * Wires[^1].OhmPerM * longest * 2, false);
-            var endV = v - drop - wireDrop;
+            // 12/24 V strips: the whole path may lose 10 % of V, so the wires get what the strip itself doesn't use. 5 V: 3 %.
+            var wireBudget = v >= 12 ? Math.Max(v * 0.01, v * 0.10 - drop) : v * 0.03;
+            var (awg, wireDrop, dropOk) = fuse > 0 ? PickWire(segA, fuse, longest, wireBudget) : (0, segA * Wires[^1].OhmPerM * longest * 2, false);
+            var rawEndV = v - drop - wireDrop;
+            // Physically the far end can't go below 0 V: past that point the plan just doesn't work.
+            var workable = rawEndV > 0 && awg != 0;
+            var endV = Math.Max(0, rawEndV);
+            if (rawEndV <= 0)
+                issues.Add(new("error", $"{p.Name}: not workable as planned: the feed wiring and strip would drop more than the whole {F(v, "0")} V. Add feed points, shorten the runs or split the strip.", p.Id));
 
             var railId = v == 12 ? "12v" : "5v";
             var rail = rails.FirstOrDefault(r => r.Id == railId);
@@ -400,44 +484,62 @@ public static class Circuit
             if (awg == 0)
                 issues.Add(new("error", $"{p.Name}: {F(segA, "0.0")} A per feed needs more than a 30 A fuse and 12 AWG wire. Use more feed points.", p.Id));
             else if (!dropOk)
-                issues.Add(new("warning", $"{p.Name}: even 12 AWG drops {F(wireDrop, "0.00")} V over the {F(longest, "0.#")} m feed run (limit {F(v * 0.03, "0.00")} V). Move the PSU closer to the strip, feed from both ends, or add feed points.", p.Id));
+                issues.Add(new("warning", $"{p.Name}: even {Gauge(12)} drops {F(wireDrop, "0.00")} V over the {F(longest, "0.#")} m feed run (limit {F(wireBudget, "0.00")} V). Put the PSU at the strip's centre, feed from both ends, or add feed points.", p.Id));
             if (dataM > 15)
                 issues.Add(new("warning", $"{p.Name}: {data}", p.Id));
 
             strips.Add(new StripPlan(p.Id, p.Name, chip, v, leds, Math.Round(lengthM, 2), Math.Round(peakA, 2), Math.Round(dropUnfed, 2), feeds, recommended,
                 Math.Round(endV, 2), v == 5 ? 4.5 : 10.5, feedAt, awg == 0 ? "none fits" : $"{awg} AWG", Math.Round(wireDrop, 3),
-                fuse > 0 ? $"{F(fuse, "0.#")} A" : "none fits", psus, cap, data, dataFix, ohmPerM));
+                fuse > 0 ? $"{F(fuse, "0.#")} A" : "none fits", psus, cap, data, dataFix, ohmPerM, workable));
 
-            bom.Add(new BomItem($"C{nC++}", "power", "Electrolytic capacitor", $"1000 uF {(v == 12 ? "25" : "16")} V", feeds, "Across + and GND at each feed point: absorbs the inrush when the strip switches on.", true));
-            bom.Add(new BomItem($"F{nF++}", "protection", "Inline blade fuse + holder", fuse > 0 ? $"{F(fuse, "0.#")} A" : "-", feeds, $"One per feed wire ({F(segA, "0.0")} A each), so a short can't melt the wiring. The wire is sized to carry the fuse's rating.", true));
-            bom.Add(new BomItem($"W{nW++}", "wiring", "Silicone feed wire pair (red/black)", awg == 0 ? "-" : $"{awg} AWG, {F(feedLens.Sum(), "0.#")} m total", 1,
+            bom.Add(new BomItem(refs.Next("C"), "power", "Electrolytic capacitor", $"1000 uF {(v == 12 ? "25" : "16")} V", feeds, "Across + and GND at each feed point: absorbs the inrush when the strip switches on.", true));
+            bom.Add(new BomItem(refs.Next("F"), "protection", FuseKind(fuse), fuse > 0 ? $"{F(fuse, "0.#")} A" : "-", feeds, $"One per feed wire ({F(segA, "0.0")} A each), so a short can't melt the wiring. The wire is sized to carry the fuse's rating.", true));
+            bom.Add(new BomItem(refs.Next("W"), "wiring", "Silicone feed wire pair (red/black)", awg == 0 ? "-" : $"{Gauge(awg)}, {F(feedLens.Sum(), "0.#")} m total", 1,
                 $"{feeds} feed run{(feeds > 1 ? "s" : "")} from the PSU to the centre of each section ({string.Join(", ", feedLens.Select(x => F(x, "0.#") + " m"))}); the longest drops {F(wireDrop * 1000, "0")} mV at full load.", true));
-            bom.Add(new BomItem($"R{nR++}", "signal", "Resistor", "330 ohm 1/4 W", 1, $"{p.Name}: in series with DATA, close to the first pixel: damps ringing on the data line.", true));
+            bom.Add(new BomItem(refs.Next("R"), "signal", "Resistor", "330 ohm 1/4 W", 1, $"{p.Name}: in series with DATA, close to the first pixel: damps ringing on the data line.", true));
         }
+        string? shifterRef = null;
         if (stripCurrents.Count > 0)
         {
-            bom.Add(new BomItem("U7", "signal", "74AHCT125 level shifter", "3.3 V to 5 V, quad buffer (powered from 5 V)", (stripCurrents.Count + 3) / 4,
+            shifterRef = refs.Next("U");
+            bom.Add(new BomItem(shifterRef, "signal", "74AHCT125 level shifter", "3.3 V to 5 V, quad buffer (powered from 5 V)", (stripCurrents.Count + 3) / 4,
                 "Lifts the ESP's 3.3 V data to the 5 V logic level the pixels need; one chip serves up to four strips. Tie the /OE pins (1, 4, 10, 13) to GND, tie unused A inputs to GND, and fit a 100 nF ceramic capacitor from VCC (pin 14) to GND right at the chip.", true));
-            bom.Add(new BomItem($"C{nC++}", "power", "Ceramic capacitor", "100 nF", (stripCurrents.Count + 3) / 4, "Decouples the 74AHCT125 (VCC pin 14 to GND).", true));
+            bom.Add(new BomItem(refs.Next("C"), "power", "Ceramic capacitor", "100 nF", (stripCurrents.Count + 3) / 4, "Decouples the 74AHCT125 (VCC pin 14 to GND).", true));
         }
 
         // ---- passives for sensors
         foreach (var (p, s) in parts)
         {
-            if (s.Id == "dht22") bom.Add(new BomItem($"R{nR++}", "signal", "Resistor", "10 k pull-up to 3.3 V", 1, $"{p.Name}: DHT22 data needs a pull-up (skip it if you use a 3-pin breakout).", true));
+            if (s.Id == "dht22") bom.Add(new BomItem(refs.Next("R"), "signal", "Resistor", "10 k pull-up to 3.3 V", 1, $"{p.Name}: DHT22 data needs a pull-up (skip it if you use a 3-pin breakout).", true));
             if (s.Id is "reed" or "button" && p.Pins.GetValueOrDefault("in") is { } inPin && DeviceDesign.NoInternalPullup(board, inPin))
-                bom.Add(new BomItem($"R{nR++}", "signal", "Resistor", "10 k pull-up to 3.3 V", 1, $"{p.Name}: {inPin} has no internal pull-up, so it needs an external one.", true));
-            if (s.Id == "relay") bom.Add(new BomItem($"K{nK++}", "note", "(included on module)", "transistor + flyback diode", 0, $"{p.Name}: the relay module already has its driver and flyback diode.", true));
+                bom.Add(new BomItem(refs.Next("R"), "signal", "Resistor", "10 k pull-up to 3.3 V", 1, $"{p.Name}: {inPin} has no internal pull-up, so it needs an external one.", true));
+            if (s.Interface == PartInterface.Relay && RelayNeedsDriver(board))
+            {
+                // The checks say a 3.3 V GPIO can't drive the module directly: the transistor driver is the alternative to JD-VCC wiring.
+                bom.Add(new BomItem(refs.Next("Q"), "option", "NPN transistor (or logic-level MOSFET)", "BC337 / 2N2222 (or AO3400)", 1, $"{p.Name}: drives the relay coil from 3.3 V GPIO, if you don't use the JD-VCC wiring or a 3.3 V-trigger module.", true));
+                bom.Add(new BomItem(refs.Next("R"), "option", "Resistor", "1 k base resistor (100 ohm gate resistor for a MOSFET)", 1, $"{p.Name}: between the GPIO and the transistor.", true));
+                bom.Add(new BomItem(refs.Next("D"), "option", "Flyback diode", "1N4148 (or 1N4007)", 1, $"{p.Name}: across the relay coil, cathode to +5 V, so switching off doesn't kill the transistor.", true));
+            }
+            if (s.Interface == PartInterface.PowerMeter && !board.Is5VTolerant)
+            {
+                bom.Add(new BomItem(refs.Next("R"), "signal", "Resistor", "10 k (series, CF and CF1)", 2, $"{p.Name}: CF and CF1 are 5 V outputs; a 10 k / 20 k divider brings them to 3.3 V for the ESP.", true));
+                bom.Add(new BomItem(refs.Next("R"), "signal", "Resistor", "20 k (to GND, CF and CF1)", 2, $"{p.Name}: lower half of the CF/CF1 divider (5 V x 20/30 = 3.3 V).", true));
+            }
         }
         var oneWireBuses = parts.Where(x => x.Spec.Interface == PartInterface.OneWire).Select(x => x.Part.Pins.GetValueOrDefault("data")).Distinct().ToList();
         foreach (var bus in oneWireBuses)
-            bom.Add(new BomItem($"R{nR++}", "signal", "Resistor", "4.7 k pull-up to 3.3 V", 1, $"1-Wire bus on {bus}: one pull-up per bus, not per sensor.", true));
+            bom.Add(new BomItem(refs.Next("R"), "signal", "Resistor", "4.7 k pull-up to 3.3 V", 1, $"1-Wire bus on {bus}: one pull-up per bus, not per sensor.", true));
         if (parts.Any(x => x.Spec.Interface == PartInterface.I2c))
-            bom.Add(new BomItem($"R{nR++}", "signal", "Resistors (if not on breakouts)", "2 x 4.7 k pull-ups on SDA/SCL", 1, "Most I2C breakouts already have them; only one set is needed per bus.", true));
+            bom.Add(new BomItem(refs.Next("R"), "signal", "Resistors (if not on breakouts)", "2 x 4.7 k pull-ups on SDA/SCL", 1, "Most I2C breakouts already have them; only one set is needed per bus.", true));
         bom.Insert(1, new BomItem("U1", "controller", board.Name, board.Chip, 1, "The controller.", false));
+        var partRefs = new Dictionary<string, string>();
         foreach (var (p, s) in parts.Where(x => x.Spec.Interface != PartInterface.Internal))
-            bom.Add(new BomItem(p.Id.ToUpperInvariant(), "part", s.Name, p.Name, 1, s.Summary, false));
-        bom.Add(new BomItem($"W{nW++}", "wiring", "Dupont / solid-core hook-up wire", "22 AWG for signals", 1, "Signals and sensor power.", true));
+        {
+            var pr = refs.Next(PartPrefix(s));
+            partRefs[p.Id] = pr;
+            bom.Add(new BomItem(pr, "part", s.Name, p.Name, 1, s.Summary, false));
+        }
+        bom.Add(new BomItem(refs.Next("W"), "wiring", "Dupont / solid-core hook-up wire", "22 AWG for signals", 1, "Signals and sensor power.", true));
 
         // ---- recompute rail loads with upstream conversion, and check capacities
         var finalRails = new List<Rail>(rails);
@@ -470,15 +572,37 @@ public static class Circuit
             issues.Add(new("warning", $"{r.Source} gives {F(r.CapacityA, "0.#")} A on the {r.Label} rail but the loads can draw {F(r.PeakA, "0.0")} A."));
         foreach (var r in finalRails.Where(r => r.Id == "3v3" && r.CapacityA > 0 && r.PeakA > r.CapacityA))
             issues.Add(new("warning", $"The {r.Source} gives about {F(r.CapacityA * 1000, "0")} mA on the 3.3 V rail but the board and parts can draw {F(r.PeakA * 1000, "0")} mA. Power the bigger 3.3 V parts from their own regulator."));
-        if (supply.Kind != "battery" && supply.Kind != "mains" && board.Family != "rpi" && srcV > 5.5 && !rails.Any(r => r.Id == "5v" && r.FedFrom == "src"))
+        if (!rail5Error && supply.Kind != "battery" && supply.Kind != "mains" && board.Family != "rpi" && srcV > 5.5 && !rails.Any(r => r.Id == "5v" && r.FedFrom == "src"))
             issues.Add(new("error", $"Never feed {F(srcV, "0")} V into the board's 5V/VIN pin: it needs a buck converter."));
         if (board.Family == "rpi" && supply.Kind == "usb" && supply.Ma < 2500)
             issues.Add(new("warning", $"A {board.Name} wants a 5.1 V {(board.Id == "rpi-4" ? "3" : "2.5")} A supply; weaker ones cause undervoltage throttling."));
 
         finalRails = finalRails.Select(r => r with { PeakA = Math.Round(r.PeakA, 3), IdleA = Math.Round(r.IdleA, 3) }).ToList();
-        var schematic = Draw(d, board, supply, finalRails, strips, parts);
+        var schematic = Draw(d, board, supply, finalRails, strips, parts, partRefs, shifterRef);
         return new CircuitPlan(supply.Label, finalRails, bom, strips, issues, schematic, runtime);
     }
+
+    /// <summary>Hands out U1, U2, R1, R2... in order per prefix.</summary>
+    private sealed class RefCounter
+    {
+        private readonly Dictionary<string, int> _next = new();
+
+        public string Next(string prefix)
+        {
+            var n = _next.GetValueOrDefault(prefix) + 1;
+            _next[prefix] = n;
+            return prefix + n.ToString(CultureInfo.InvariantCulture);
+        }
+    }
+
+    /// <summary>Designator prefix for a part: K relay, LED strip, SW switches and contacts, U modules and sensors.</summary>
+    private static string PartPrefix(PartSpec s) => s.Interface switch
+    {
+        PartInterface.Relay => "K",
+        PartInterface.LedStrip => "LED",
+        _ when s.Id is "button" or "reed" => "SW",
+        _ => "U",
+    };
 
     private static double DropFor(double totalA, double ohmPerM, double lengthM, int feeds)
     {
@@ -552,7 +676,7 @@ public static class Circuit
             }
             loads[r.Id] = Math.Round(a, 3);
             if (r.CapacityA > 0 && a > r.CapacityA && overload is null)
-                overload = $"{r.Label} rail: {F(a, "0.00")} A from {r.Source} rated {F(r.CapacityA, "0.0#")} A";
+                overload = $"{r.Label} rail: {Amps(a)} from {r.Source} rated {Amps(r.CapacityA)}";
         }
         // A strip so starved the board's own rail collapses: on a shared 5 V rail the end voltage is the rail.
         return new CircuitLive(loads, ends, overload);
@@ -561,7 +685,7 @@ public static class Circuit
     // ------------------------------------------------------------ schematic
 
     private static Schematic Draw(DeviceConfig d, BoardSpec board, SupplyOption supply, IReadOnlyList<Rail> rails,
-        IReadOnlyList<StripPlan> strips, List<(PartConfig Part, PartSpec Spec)> parts)
+        IReadOnlyList<StripPlan> strips, List<(PartConfig Part, PartSpec Spec)> parts, IReadOnlyDictionary<string, string> partRefs, string? shifterRef)
     {
         var srails = new List<SchematicRail>();
         string Color(double v) => v >= 100 ? "#ff8a5c" : v >= 20 ? "#ff6b9a" : v >= 11 ? "#f5b445" : v >= 4.5 ? "#ff6b6b" : "#ffa94d";
@@ -596,14 +720,17 @@ public static class Circuit
         blocks.Add(new SchematicBlock("U1", board.Name, board.Chip, "mcu", 1, mcuPins));
 
         // Level shifter for strips.
-        if (strips.Count > 0)
-            blocks.Add(new SchematicBlock("U7", "74AHCT125", "3.3 → 5 V buffer", "ic", 2,
-                [new("VCC", rail5 ?? "src", "power"), new("GND", "gnd", "gnd"), .. strips.Select((s, i) => new SchematicPin($"A{i + 1}→Y{i + 1}", s.PartId, "signal"))]));
+        // One 74AHCT125 (four channels) serves the strips; a second one only past four strips.
+        if (strips.Count > 0 && shifterRef is not null)
+            blocks.Add(new SchematicBlock(shifterRef, "74AHCT125", strips.Count > 4 ? $"3.3 → 5 V buffer, {(strips.Count + 3) / 4} chips" : "3.3 → 5 V buffer, one chip for all strips", "ic", 2,
+                [new("VCC", rail5 ?? "src", "power"), new("GND", "gnd", "gnd"), .. strips.Select((s, i) => new SchematicPin($"A{i % 4 + 1}→Y{i % 4 + 1}", s.PartId, "signal"))]));
+        var oneWireSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var relayJdVcc = RelayNeedsDriver(board);
 
         // Column 3: parts.
         foreach (var (p, s) in parts.Where(x => x.Spec.Interface != PartInterface.Internal))
         {
-            var refName = p.Id.ToUpperInvariant();
+            var refName = partRefs.GetValueOrDefault(p.Id) ?? p.Id.ToUpperInvariant();
             var pins = new List<SchematicPin>();
             string? railFor = s.Supply switch
             {
@@ -613,14 +740,20 @@ public static class Circuit
                 _ => "3v3",
             };
             if (s.Interface == PartInterface.Relay) railFor = rail5 ?? "src";
-            if (railFor is not null) pins.Add(new(s.Supply == "12V" ? "+12V" : s.Supply == "5V" || s.Interface == PartInterface.Relay ? "+5V" : "VCC", railFor, "power"));
+            if (s.Interface == PartInterface.Relay && relayJdVcc)
+            {
+                // JD-VCC jumper removed: the opto runs from 3.3 V (so a 3.3 V high really turns it off), the coil from 5 V.
+                pins.Add(new("VCC (opto)", "3v3", "power"));
+                pins.Add(new("JD-VCC (coil)", railFor!, "power"));
+            }
+            else if (railFor is not null) pins.Add(new(s.Supply == "12V" ? "+12V" : s.Supply == "5V" || s.Interface == PartInterface.Relay ? "+5V" : "VCC", railFor, "power"));
             foreach (var role in s.PinRoles) pins.Add(new(role.ToUpperInvariant(), p.Pins.GetValueOrDefault(role) ?? "?", "signal"));
             pins.Add(new("GND", "gnd", "gnd"));
             var strip = strips.FirstOrDefault(x => x.PartId == p.Id);
             var subtitle = strip is not null
                 ? $"{strip.Leds} LEDs, {F(strip.LengthM, "0.#")} m, {F(strip.PeakA, "0.0")} A peak, {strip.Feeds} feed{(strip.Feeds > 1 ? "s" : "")}"
                 : s.Name;
-            blocks.Add(new SchematicBlock(refName, p.Name, subtitle, s.Interface == PartInterface.LedStrip ? "strip" : "part", 3, pins, s.Id));
+            blocks.Add(new SchematicBlock(refName, p.Name, subtitle, s.Interface == PartInterface.LedStrip ? "strip" : "part", 3, pins, s.Id, p.Id));
 
             foreach (var role in s.PinRoles)
             {
@@ -630,13 +763,17 @@ public static class Circuit
                 var kind = s.OutputRoles.Contains(role) ? "out" : "in";
                 if (s.Interface == PartInterface.LedStrip)
                 {
-                    inline.Add(new("ic", "74AHCT125"));
+                    var ch = strips.ToList().FindIndex(x => x.PartId == p.Id);
+                    inline.Add(new("ic", $"{shifterRef ?? "74AHCT125"} A{ch % 4 + 1}→Y{ch % 4 + 1}"));
                     inline.Add(new("resistor", "330 Ω"));
                     links.Add(new SchematicLink("U1", pin, refName, role.ToUpperInvariant(), pin, kind, inline, strip?.DataFix));
                     continue;
                 }
                 if (s.Id == "dht22") inline.Add(new("pullup", "10 k to 3.3 V"));
-                if (s.Interface == PartInterface.OneWire) inline.Add(new("pullup", "4.7 k to 3.3 V"));
+                if (s.Interface == PartInterface.OneWire)
+                    inline.Add(oneWireSeen.Add(pin) ? new("pullup", "4.7 k to 3.3 V (one per bus)") : new("note", "shares the bus pull-up"));
+                if (s.Interface == PartInterface.PowerMeter && role is "cf" or "cf1" && !board.Is5VTolerant)
+                    inline.Add(new("divider", "10 k / 20 k to 3.3 V"));
                 if (s.Id is "reed" or "button")
                     inline.Add(DeviceDesign.NoInternalPullup(board, pin) ? new("pullup", "10 k to 3.3 V (no internal pull-up)") : new("note", "INPUT_PULLUP"));
                 if (s.Interface == PartInterface.I2c) inline.Add(new("note", role == "sda" ? "SDA (shared bus)" : "SCL (shared bus)"));

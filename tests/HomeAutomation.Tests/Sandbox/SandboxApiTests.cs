@@ -72,6 +72,44 @@ public sealed class SandboxApiTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Missing_required_fields_are_a_bad_request_with_an_explanation()
+    {
+        // A part without its required id.
+        var noId = await _http.PostAsync("/api/devices", new StringContent("""{"name":"X","roomId":"lounge","board":"esp32-c6","parts":[{"part":"sht40","name":"C"}]}""", Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.BadRequest, noId.StatusCode);
+        using (var doc = JsonDocument.Parse(await noId.Content.ReadAsStringAsync()))
+            Assert.Contains("id", doc.RootElement.GetProperty("error").GetString());
+
+        // A design check without the device's required fields (mac, roomId...).
+        var check = await _http.PostAsync("/api/design/check", new StringContent("""{"board":"esp32-c6","parts":[]}""", Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.BadRequest, check.StatusCode);
+        using (var doc = JsonDocument.Parse(await check.Content.ReadAsStringAsync()))
+            Assert.StartsWith("Invalid request body", doc.RootElement.GetProperty("error").GetString());
+
+        // No body at all.
+        var empty = await _http.PostAsync("/api/devices", new StringContent("", Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.BadRequest, empty.StatusCode);
+        Assert.Contains("error", await empty.Content.ReadAsStringAsync());
+    }
+
+    [Fact]
+    public async Task Design_check_returns_per_rail_power_and_a_suggested_supply()
+    {
+        var res = await _http.PostAsJsonAsync("/api/design/check", new
+        {
+            id = "x", name = "Strip", roomId = "lounge", mac = "AABBCCDDEEFF", board = "esp32-c6", firmware = "esphome",
+            supplyKind = "usb", supplyVolts = 5, supplyMa = 2000,
+            parts = new[] { new { id = "strip", part = "ws2815", name = "Strip", pins = new Dictionary<string, string> { ["data"] = "GPIO18" }, options = new Dictionary<string, double> { ["leds"] = 120 } } },
+        });
+        Assert.Equal(HttpStatusCode.OK, res.StatusCode);
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        var s = doc.RootElement.GetProperty("suggestedSupply");
+        Assert.Equal(12, s.GetProperty("volts").GetDouble());
+        Assert.True(s.GetProperty("converters").GetArrayLength() > 0);
+        Assert.True(doc.RootElement.GetProperty("power").GetProperty("rails").GetArrayLength() > 1);
+    }
+
+    [Fact]
     public async Task Malformed_action_body_is_a_bad_request_and_contacts_must_exist()
     {
         var hallway = World.Devices.First(d => d.Config.Name == "Hallway Sensor").Config.Id;

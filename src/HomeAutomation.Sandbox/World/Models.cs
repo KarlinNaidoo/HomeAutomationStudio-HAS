@@ -25,7 +25,8 @@ public sealed class WorldConfig
 {
     /// <summary>Schema version of world.json; files from a newer sandbox are not loaded (and not overwritten).</summary>
     public const int CurrentVersion = 2;
-    public int Version { get; set; } = CurrentVersion;
+    /// <summary>A file without the field is version 1; the sandbox stamps <see cref="CurrentVersion"/> when it saves.</summary>
+    public int Version { get; set; } = 1;
     public NetworkConfig Network { get; set; } = new();
     public List<RoomConfig> Rooms { get; set; } = [];
     public List<DeviceConfig> Devices { get; set; } = [];
