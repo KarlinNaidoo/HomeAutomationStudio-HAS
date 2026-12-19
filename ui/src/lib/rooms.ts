@@ -86,6 +86,18 @@ export function climateOf(devices: DeviceSnapshot[]): Climate {
 }
 
 /** A new room's id (its name as a slug, then -2, -3... if taken) and an order after every existing room. */
+export const MAX_ROOM_NAME = 60
+
+/** Why a room name can't be used, or undefined when it can. `exceptId` is the room being renamed. */
+export function roomNameProblem(rooms: Pick<Room, 'id' | 'name'>[], name: string, exceptId?: string): string | undefined {
+  const n = name.trim()
+  if (!n) return 'A room needs a name.'
+  if (n.length > MAX_ROOM_NAME) return `Room names can be at most ${MAX_ROOM_NAME} characters.`
+  const key = n.toLowerCase().replace(/\s+/g, ' ')
+  if (rooms.some((r) => r.id !== exceptId && r.name.trim().toLowerCase().replace(/\s+/g, ' ') === key)) return `There is already a room called “${n}”.`
+  return undefined
+}
+
 export function newRoomPlacement(rooms: Pick<Room, 'id' | 'order'>[], name: string): { id: string; order: number } {
   return {
     id: uniqueId(slug(name), rooms.map((r) => r.id)),

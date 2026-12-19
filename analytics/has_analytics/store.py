@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import bisect
 from collections import defaultdict
-from datetime import datetime
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
+from datetime import time as dtime
 from typing import Protocol, Sequence
 
 from .events import StateRow
@@ -37,11 +39,47 @@ class Store(Protocol):
     async def close(self) -> None: ...
 
 
-def consumed(values: Sequence[float]) -> float:
-    """Energy used according to a cumulative counter: the sum of positive steps. A step down means the
-    device's counter was reset (power loss, firmware update), so it adds nothing instead of cancelling
-    out everything counted before it."""
-    return sum(max(b - a, 0.0) for a, b in zip(values, values[1:]))
+#: Plausibility cap for energy counters: no household meter draws more than this, so a larger step between two
+#: readings is a glitch (corrupt reading, counter swapped) and is ignored.
+MAX_KW = 25.0
+
+#: How long a query may wait for a database connection / take before failing instead of hanging a request.
+ACQUIRE_TIMEOUT = 5.0
+COMMAND_TIMEOUT = 15.0
+
+
+class StoreUnavailable(Exception):
+    """The database could not be reached or did not answer in time."""
+
+
+def energy_step(a: float, b: float, hours: float, max_kw: float = MAX_KW) -> float:
+    """Energy between two readings of a cumulative kWh counter, Prometheus-style: a step down means the counter
+    was reset (power loss, firmware update) and counted ``b`` since; a step larger than ``max_kw`` could deliver in
+    the elapsed time is implausible and counts nothing."""
+    delta = b - a if b >= a else b
+    return delta if delta <= max_kw * max(hours, 0.0) else 0.0
+
+
+def consumed(points: Sequence[tuple[datetime, float]], max_kw: float = MAX_KW) -> float:
+    """Energy used according to a series of (time, counter) readings in time order."""
+    return sum(energy_step(a, b, (tb - ta).total_seconds() / 3600, max_kw) for (ta, a), (tb, b) in zip(points, points[1:]))
+
+
+def _window_points(series: Sequence[StateRow], since: datetime) -> list[tuple[datetime, float]]:
+    """Numeric readings from ``since`` on, preceded by the last reading before it, so the step across the window
+    start is counted (and attributed to the window)."""
+    numeric = [(r.time, r.value_num) for r in series if r.value_num is not None]
+    i = bisect.bisect_left(numeric, since, key=lambda p: p[0])
+    return numeric[max(i - 1, 0):]
+
+
+def _window_start(days: int, tz: str) -> datetime:
+    """Local midnight at the start of the oldest of the last ``days`` days."""
+    from zoneinfo import ZoneInfo
+
+    zone = ZoneInfo(tz)
+    first = datetime.now(zone).date() - timedelta(days=days - 1)
+    return datetime.combine(first, dtime.min, tzinfo=zone)
 
 
 def _day_keys(days: int, tz: str) -> list[str]:
@@ -75,18 +113,21 @@ class MemoryStore:
         ]
 
     async def energy_kwh(self, device_id: str, capability: str, since: datetime) -> float | None:
-        pts = [r.value_num for r in self._series.get((device_id, capability), []) if r.time >= since and r.value_num is not None]
-        return consumed(pts) if pts else None
+        pts = _window_points(self._series.get((device_id, capability), []), since)
+        if not any(t >= since for t, _ in pts):
+            return None
+        return consumed(pts)
 
     async def energy_daily(self, device_id: str, capability: str, days: int, tz: str) -> list[dict]:
         from zoneinfo import ZoneInfo
 
         zone = ZoneInfo(tz)
-        per_day: dict[str, list[float]] = defaultdict(list)
-        for r in self._series.get((device_id, capability), []):
-            if r.value_num is not None:
-                per_day[r.time.astimezone(zone).date().isoformat()].append(r.value_num)
-        return [{"date": d, "kwh": round(consumed(per_day[d]), 4) if per_day.get(d) else 0.0} for d in _day_keys(days, tz)]
+        pts = _window_points(self._series.get((device_id, capability), []), _window_start(days, tz))
+        per_day: dict[str, float] = defaultdict(float)
+        for (ta, a), (tb, b) in zip(pts, pts[1:]):
+            # Each step belongs to the day of the later reading.
+            per_day[tb.astimezone(zone).date().isoformat()] += energy_step(a, b, (tb - ta).total_seconds() / 3600)
+        return [{"date": d, "kwh": round(per_day.get(d, 0.0), 4)} for d in _day_keys(days, tz)]
 
     async def close(self) -> None:
         return None
@@ -100,15 +141,24 @@ class TimescaleStore:
     async def connect(cls, dsn: str) -> "TimescaleStore":
         import asyncpg
 
-        pool = await asyncpg.create_pool(dsn, min_size=1, max_size=5)
+        pool = await asyncpg.create_pool(dsn, min_size=1, max_size=5, command_timeout=COMMAND_TIMEOUT)
         async with pool.acquire() as con:
             await con.execute(SCHEMA)
         return cls(pool)
 
+    @asynccontextmanager
+    async def _conn(self):
+        """A pooled connection, failing with StoreUnavailable instead of waiting forever for a down database."""
+        try:
+            async with self._pool.acquire(timeout=ACQUIRE_TIMEOUT) as con:
+                yield con
+        except (TimeoutError, OSError) as ex:
+            raise StoreUnavailable(str(ex) or type(ex).__name__) from ex
+
     async def write(self, rows: Sequence[StateRow]) -> None:
         if not rows:
             return
-        async with self._pool.acquire() as con:
+        async with self._conn() as con:
             # COPY is an order of magnitude faster than INSERT for batches.
             await con.copy_records_to_table(
                 "state_history",
@@ -117,7 +167,7 @@ class TimescaleStore:
             )
 
     async def history(self, device_id: str, capability: str, since: datetime, bucket_seconds: int | None) -> list[dict]:
-        async with self._pool.acquire() as con:
+        async with self._conn() as con:
             if bucket_seconds:
                 recs = await con.fetch(
                     """SELECT time_bucket(make_interval(secs => $4), time) AS b,
@@ -135,32 +185,42 @@ class TimescaleStore:
             )
             return [{"time": r["time"].isoformat(), "value": r["value_num"] if r["value_num"] is not None else r["value_text"]} for r in recs]
 
+    # The readings of one counter from $3 on, plus the last one before $3, each with the step from its predecessor
+    # (same rules as energy_step: a step down is a reset worth the new value, an implausible step counts nothing).
+    _STEPS_SQL = """
+        WITH pts AS (
+            (SELECT time, value_num FROM state_history
+              WHERE device_id = $1 AND capability = $2 AND value_num IS NOT NULL AND time < $3
+              ORDER BY time DESC LIMIT 1)
+            UNION ALL
+            (SELECT time, value_num FROM state_history
+              WHERE device_id = $1 AND capability = $2 AND value_num IS NOT NULL AND time >= $3)
+        ), pairs AS (
+            SELECT time, value_num AS b,
+                   lag(value_num) OVER (ORDER BY time) AS a,
+                   (extract(epoch FROM time - lag(time) OVER (ORDER BY time)) / 3600.0)::float8 AS hours
+            FROM pts
+        ), steps AS (
+            SELECT time, CASE WHEN b >= a THEN b - a ELSE b END AS delta, hours FROM pairs
+        )
+        SELECT time, CASE WHEN delta IS NULL OR delta > $4::float8 * greatest(hours, 0) THEN 0 ELSE delta END AS kwh
+        FROM steps WHERE time >= $3"""
+
     async def energy_kwh(self, device_id: str, capability: str, since: datetime) -> float | None:
-        async with self._pool.acquire() as con:
-            # Sum of positive steps between consecutive readings, so a counter reset is not a negative jump.
+        async with self._conn() as con:
             v = await con.fetchval(
-                """SELECT CASE WHEN count(*) = 0 THEN NULL ELSE coalesce(sum(greatest(delta, 0)), 0) END FROM (
-                       SELECT value_num - lag(value_num) OVER (ORDER BY time) AS delta
-                       FROM state_history
-                       WHERE device_id=$1 AND capability=$2 AND time >= $3 AND value_num IS NOT NULL
-                   ) s""",
-                device_id, capability, since,
+                f"SELECT CASE WHEN count(*) = 0 THEN NULL ELSE coalesce(sum(kwh), 0) END FROM ({self._STEPS_SQL}) s",
+                device_id, capability, since, MAX_KW,
             )
             return float(v) if v is not None else None
 
     async def energy_daily(self, device_id: str, capability: str, days: int, tz: str) -> list[dict]:
-        async with self._pool.acquire() as con:
+        async with self._conn() as con:
+            # Each step is attributed to the local day of the later reading.
             recs = await con.fetch(
-                """SELECT d, sum(greatest(delta, 0)) AS kwh FROM (
-                       SELECT to_char(time AT TIME ZONE $4, 'YYYY-MM-DD') AS d,
-                              value_num - lag(value_num) OVER (
-                                  PARTITION BY to_char(time AT TIME ZONE $4, 'YYYY-MM-DD') ORDER BY time) AS delta
-                       FROM state_history
-                       WHERE device_id = $1 AND capability = $2 AND value_num IS NOT NULL
-                         AND time >= now() - make_interval(days => $3)
-                   ) s
-                   GROUP BY d""",
-                device_id, capability, days + 1, tz,
+                f"""SELECT to_char(time AT TIME ZONE $5::text, 'YYYY-MM-DD') AS d, sum(kwh) AS kwh
+                    FROM ({self._STEPS_SQL}) s GROUP BY d""",
+                device_id, capability, _window_start(days, tz), MAX_KW, tz,
             )
         by_day = {r["d"]: float(r["kwh"] or 0) for r in recs}
         return [{"date": d, "kwh": round(by_day.get(d, 0.0), 4)} for d in _day_keys(days, tz)]

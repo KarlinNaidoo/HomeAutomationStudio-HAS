@@ -2,22 +2,41 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 
 from .events import rows_from_event
-from .store import MemoryStore, Store, TimescaleStore
+from .store import MemoryStore, Store, StoreUnavailable, TimescaleStore
 from .writer import BatchWriter
 
 log = logging.getLogger("has_analytics")
 
 
-def create_app(store: Store | None = None, nats_url: str | None = None, subject_prefix: str = "has") -> FastAPI:
+#: Longest a request waits for buffered rows to reach the database before answering from what is stored.
+API_FLUSH_TIMEOUT = float(os.environ.get("API_FLUSH_TIMEOUT", "3"))
+
+
+def create_app(store: Store | None = None, nats_url: str | None = None, subject_prefix: str = "has",
+               api_flush_timeout: float | None = None) -> FastAPI:
     state: dict = {}
+    flush_timeout = API_FLUSH_TIMEOUT if api_flush_timeout is None else api_flush_timeout
+
+    async def flush_for_request() -> None:
+        """Writes the rows buffered when the request arrived, so a reading taken a moment ago is included. A slow or
+        down database must not hang the request: after the timeout we answer with what is already stored."""
+        writer: BatchWriter = state["writer"]
+        try:
+            await asyncio.wait_for(writer.flush(limit=writer.pending, from_api=True), timeout=flush_timeout)
+        except TimeoutError:
+            log.warning("Flushing buffered rows for a request took over %.1fs; answering from stored data", flush_timeout)
+        except Exception:
+            log.warning("Flushing buffered rows for a request failed; answering from stored data", exc_info=True)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -51,6 +70,10 @@ def create_app(store: Store | None = None, nats_url: str | None = None, subject_
     app = FastAPI(title="Home Automation Studio analytics", lifespan=lifespan)
     app.state.svc = state
 
+    @app.exception_handler(StoreUnavailable)
+    async def store_unavailable(_: Request, ex: StoreUnavailable):
+        return JSONResponse({"detail": f"history database unavailable: {ex}"}, status_code=503)
+
     @app.get("/health")
     async def health():
         nc = state.get("nats")
@@ -72,13 +95,13 @@ def create_app(store: Store | None = None, nats_url: str | None = None, subject_
         hours: float = Query(24, gt=0, le=24 * 366),
         bucket: int | None = Query(None, ge=1, description="Average into buckets of this many seconds"),
     ):
-        await state["writer"].flush()
+        await flush_for_request()
         since = datetime.now(timezone.utc) - timedelta(hours=hours)
         return {"deviceId": device_id, "capability": capability, "points": await state["store"].history(device_id, capability, since, bucket)}
 
     @app.get("/energy/{device_id}")
     async def energy(device_id: str, capability: str = "energy_total:measurement", hours: float = Query(24, gt=0, le=24 * 366)):
-        await state["writer"].flush()
+        await flush_for_request()
         since = datetime.now(timezone.utc) - timedelta(hours=hours)
         kwh = await state["store"].energy_kwh(device_id, capability, since)
         if kwh is None:
@@ -98,7 +121,7 @@ def create_app(store: Store | None = None, nats_url: str | None = None, subject_
             ZoneInfo(tz)
         except (ZoneInfoNotFoundError, ValueError):
             raise HTTPException(400, "unknown time zone")
-        await state["writer"].flush()
+        await flush_for_request()
         return {"deviceId": device_id, "days": await state["store"].energy_daily(device_id, capability, days, tz)}
 
     return app

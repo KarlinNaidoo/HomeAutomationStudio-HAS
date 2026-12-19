@@ -62,16 +62,26 @@ class BatchWriter:
             self._wake.clear()
             await self.flush()
 
-    async def flush(self) -> None:
+    async def flush(self, limit: int | None = None, *, from_api: bool = False) -> None:
+        """Writes buffered rows. ``limit`` caps how many rows this call writes (API handlers pass the count present
+        when they were called, so a steady stream of new rows can't keep a request waiting). ``from_api`` flushes
+        never count toward the row-by-row fallback: only the background loop decides that a batch is poisoned."""
+        remaining = len(self._buffer) if limit is None else limit
         async with self._lock:
-            while self._buffer:
+            remaining = min(remaining, len(self._buffer))
+            while remaining > 0 and self._buffer:
                 # Pop the batch first: add() may append (and trim) while we await the write.
-                batch = self._buffer[: self._max_batch]
+                batch = self._buffer[: min(self._max_batch, remaining)]
                 del self._buffer[: len(batch)]
+                remaining -= len(batch)
                 try:
                     await self._store.write(batch)
                 except Exception:
                     self.failures += 1
+                    if from_api:
+                        log.warning("Writing %d rows for a request failed; the background writer will retry", len(batch))
+                        self._requeue(batch)
+                        return
                     self._attempts += 1
                     if self._attempts < self._max_attempts:
                         log.exception("Writing %d rows failed; will retry", len(batch))
@@ -84,6 +94,11 @@ class BatchWriter:
                         return
                     self._attempts = 0
                     continue
+                except BaseException:
+                    # Cancelled (shutdown, request timeout) mid-write: the rows were taken out of the buffer, so put
+                    # them back before letting the cancellation through. At worst they are written twice, never lost.
+                    self._requeue(batch)
+                    raise
                 self._attempts = 0
                 self.written += len(batch)
 
@@ -99,12 +114,16 @@ class BatchWriter:
         simply down, so dropping rows would lose good data."""
         ok = 0
         bad: list[StateRow] = []
-        for r in batch:
+        for i, r in enumerate(batch):
             try:
                 await self._store.write([r])
                 ok += 1
             except Exception:
                 bad.append(r)
+            except BaseException:
+                self._requeue(bad + list(batch[i:]))
+                self.written += ok
+                raise
         if ok == 0 and bad:
             self._attempts = 0  # back to cheap batch retries until the database answers again
             self._requeue(batch)

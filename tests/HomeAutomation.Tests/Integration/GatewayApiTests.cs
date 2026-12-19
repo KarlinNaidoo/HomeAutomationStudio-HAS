@@ -3,6 +3,7 @@ using System.Net.Http.Json;
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using HomeAutomation.Simulator;
 using HomeAutomation.Tests.Infrastructure;
 using Microsoft.AspNetCore.Hosting;
@@ -185,6 +186,118 @@ public sealed class GatewayApiTests : IAsyncLifetime
         }
         Assert.Equal(HttpStatusCode.NotFound, (await _http.DeleteAsync($"/api/devices/{id}")).StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, (await _http.DeleteAsync("/api/devices/nope:1")).StatusCode);
+    }
+
+    [Fact]
+    public async Task Unknown_api_routes_are_json_404_and_bad_json_gets_problem_details()
+    {
+        var res = await _http.GetAsync("/api/nope/really");
+        Assert.Equal(HttpStatusCode.NotFound, res.StatusCode);
+        Assert.Contains("json", res.Content.Headers.ContentType?.MediaType);
+
+        res = await _http.PutAsync("/api/automations/x", new StringContent("{\"id\": \"x\",", Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.BadRequest, res.StatusCode);
+        var problem = await res.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(400, problem.GetProperty("status").GetInt32());
+        Assert.False(string.IsNullOrWhiteSpace(problem.GetProperty("detail").GetString()));
+        Assert.False(string.IsNullOrWhiteSpace(problem.GetProperty("error").GetString()));
+
+        res = await _http.PutAsJsonAsync("/api/automations/r1", new
+        {
+            id = "r1",
+            trigger = new { deviceId = "mqtt:c6c6c6000001", capabilityId = "temperature:measurement", above = 30 },
+            actions = new[] { new { deviceId = "mqtt:a0b1c2d3e4f5", capabilityId = "led_strip:brightness", value = "banana" } },
+        });
+        Assert.Equal(HttpStatusCode.BadRequest, res.StatusCode);
+        Assert.Contains("expected a number", await res.Content.ReadAsStringAsync());
+    }
+
+    [Fact]
+    public async Task Motion_changes_reach_the_live_feed()
+    {
+        var ws = _factory.Server.CreateWebSocketClient();
+        using var socket = await ws.ConnectAsync(new Uri(_factory.Server.BaseAddress, "ws"), CancellationToken.None);
+        await ReceiveJson(socket); // snapshot
+        await _home.HallwaySensor.SetMotionAsync(true);
+        while (true)
+        {
+            var evt = await ReceiveJson(socket);
+            if (evt.GetProperty("type").GetString() == "state_changed"
+                && evt.GetProperty("changes").TryGetProperty("motion:binary_state", out var v))
+            {
+                Assert.True(v.GetBoolean());
+                break;
+            }
+        }
+    }
+
+    [Fact]
+    public async Task Schedule_rules_validate_and_report_usage_missing_devices_and_last_run()
+    {
+        object Schedule(object trigger) => new
+        {
+            id = "geyser",
+            name = "Geyser timer",
+            trigger,
+            actions = new object[]
+            {
+                new { deviceId = "tasmota:DC4F22D4E5F6", capabilityId = "relay:on_off", value = true },
+                new { deviceId = "tasmota:DC4F22D4E5F6", capabilityId = "relay:on_off", value = false, delayMs = 7_200_000 },
+            },
+        };
+        async Task<HttpStatusCode> Put(object trigger) => (await _http.PutAsJsonAsync("/api/automations/geyser", Schedule(trigger))).StatusCode;
+        Assert.Equal(HttpStatusCode.BadRequest, await Put(new { time = "25:00" }));
+        Assert.Equal(HttpStatusCode.BadRequest, await Put(new { time = "04:00", days = new[] { 7 } }));
+        Assert.Equal(HttpStatusCode.BadRequest, await Put(new { time = "04:00", deviceId = "mqtt:c6c6c6000001", capabilityId = "temperature:measurement" }));
+        Assert.Equal(HttpStatusCode.BadRequest, await Put(new { sun = "sunset", offsetMinutes = -30 }));   // no location yet
+        Assert.Equal(HttpStatusCode.OK, await Put(new { deviceId = "", capabilityId = "", time = "04:00", days = new[] { 1, 2, 3, 4, 5 } }));
+        await _http.PutAsJsonAsync("/api/home/settings", new { latitude = -26.2, longitude = 28.05 });
+        Assert.Equal(HttpStatusCode.OK, await Put(new { sun = "sunset", offsetMinutes = -30 }));
+        Assert.Equal(HttpStatusCode.BadRequest, (await _http.PutAsJsonAsync("/api/home/settings", new { latitude = 91 })).StatusCode);
+        var cleared = await (await _http.PutAsJsonAsync("/api/home/settings", new { clearLocation = true })).Content.ReadFromJsonAsync<JsonElement>();
+        Assert.False(cleared.TryGetProperty("latitude", out _));
+        await _http.PutAsJsonAsync("/api/home/settings", new { latitude = -26.2, longitude = 28.05 });
+
+        var usages = await _http.GetFromJsonAsync<JsonElement>("/api/devices/tasmota:DC4F22D4E5F6/usages");
+        Assert.Equal("geyser", Assert.Single(usages.EnumerateArray()).GetProperty("id").GetString());
+        Assert.Empty((await _http.GetFromJsonAsync<JsonElement>("/api/devices/mqtt:a0b1c2d3e4f5/usages")).EnumerateArray());
+
+        // Forget the geyser: the rule stays, flags the missing device, and can still be paused.
+        Assert.Equal(HttpStatusCode.NoContent, (await _http.DeleteAsync("/api/devices/tasmota:DC4F22D4E5F6")).StatusCode);
+        var rule = (await _http.GetFromJsonAsync<JsonElement>("/api/automations"))[0];
+        Assert.Equal(["tasmota:DC4F22D4E5F6"], rule.GetProperty("missingDevices").EnumerateArray().Select(e => e.GetString()));
+        Assert.False(rule.TryGetProperty("lastRunAt", out _));
+        var paused = JsonNode.Parse(rule.GetRawText())!.AsObject();
+        paused["enabled"] = false;
+        paused.Remove("missingDevices");
+        Assert.Equal(HttpStatusCode.OK, (await _http.PutAsJsonAsync("/api/automations/geyser", paused)).StatusCode);
+        paused["actions"]![0]!["value"] = false; // a real change still needs the device
+        Assert.Equal(HttpStatusCode.BadRequest, (await _http.PutAsJsonAsync("/api/automations/geyser", paused)).StatusCode);
+    }
+
+    [Fact]
+    public async Task Forgotten_device_comes_back_as_new_on_its_next_message()
+    {
+        const string id = "mqtt:c6c6c6000001";
+        Assert.Equal(HttpStatusCode.NoContent, (await _http.DeleteAsync($"/api/devices/{id}")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await _http.GetAsync($"/api/devices/{id}")).StatusCode);
+        await _home.HallwaySensor.SetTemperatureAsync(23.5);
+        await Wait.UntilAsync(async () => (await _http.GetAsync($"/api/devices/{id}")).StatusCode == HttpStatusCode.OK,
+            because: "the device re-announced itself without a restart");
+    }
+
+    [Fact]
+    public async Task Last_run_is_reported_after_a_rule_fires()
+    {
+        await _http.PutAsJsonAsync("/api/automations/hot", new
+        {
+            id = "hot",
+            trigger = new { deviceId = "mqtt:c6c6c6000001", capabilityId = "temperature:measurement", above = 30 },
+            actions = new[] { new { deviceId = "tasmota:DC4F22D4E5F6", capabilityId = "relay:on_off", value = false } },
+        });
+        await _home.HallwaySensor.SetTemperatureAsync(20);
+        await _home.HallwaySensor.SetTemperatureAsync(31);
+        await Wait.UntilAsync(async () => (await _http.GetFromJsonAsync<JsonElement>("/api/automations"))[0].TryGetProperty("lastRunAt", out _));
     }
 
     private static async Task<JsonElement> ReceiveJson(WebSocket socket)

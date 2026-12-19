@@ -53,7 +53,42 @@ curl -X PUT localhost:8080/api/automations/hall-motion -H 'Content-Type: applica
 ```
 
 Triggers fire once when they start matching (not repeatedly). `above`/`below` work for numbers,
-`conditions` must all hold, actions can have `delayMs`, rules can have a `cooldownMs`.
+`conditions` must all hold, actions can have `delayMs` (up to 24 h), rules can have a `cooldownMs`.
+Action values are checked like commands (a brightness of `"banana"` or `500` is refused).
+
+**Schedules.** A trigger can be a time of day instead of a device, in the home's time zone (Settings):
+
+```json
+"trigger": {"time": "04:00", "days": [1, 2, 3, 4, 5]}
+```
+
+`days` are 0 = Sunday .. 6 = Saturday (empty or missing = every day). Or relative to the sun, once
+the home's `latitude`/`longitude` are set (`PUT /api/home/settings`):
+
+```json
+"trigger": {"sun": "sunset", "offsetMinutes": -30}
+```
+
+A schedule fires once in its minute. Times missed while the hub was off are not caught up, and the
+minute in which the hub starts is skipped (so a restart never runs a rule twice). On the day clocks
+change, a time that doesn't exist is skipped and a repeated one runs once.
+
+`GET /api/automations` adds `lastRunAt` (since the hub started) and `missingDevices` (referenced
+devices the hub doesn't know, e.g. forgotten ones) to each rule. A rule that refers to a missing
+device can still be renamed or paused.
+
+## 6. Reaching the hub by name (optional hardening)
+
+The hub answers on any host name or IP by default, so it works from any device on your LAN. To
+accept only the names you use (protects against DNS-rebinding attacks from web pages), set the
+standard ASP.NET `AllowedHosts` list, semicolon-separated, e.g. in `docker-compose.yml`:
+
+```yaml
+environment:
+  AllowedHosts: "hub.local;192.168.1.10;localhost"
+```
+
+Requests with any other `Host` header then get a 400.
 
 ## Running without Docker (development)
 

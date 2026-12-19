@@ -61,8 +61,13 @@ public static partial class HaDiscovery
     };
 
     /// <summary>Parses topic + payload. Returns null for unsupported or malformed configs.</summary>
-    public static DiscoveredEntity? Parse(string prefix, string topic, string payload)
+    public static DiscoveredEntity? Parse(string prefix, string topic, string payload) => Parse(prefix, topic, payload, out _);
+
+    /// <summary>As <see cref="Parse(string,string,string)"/>; <paramref name="rejectedTopic"/> names the first topic in the
+    /// payload that was refused (wildcard, NUL or empty), so the caller can tell the user why the entity was ignored.</summary>
+    public static DiscoveredEntity? Parse(string prefix, string topic, string payload, out string? rejectedTopic)
     {
+        rejectedTopic = null;
         // <prefix>/<component>/[<node_id>/]<object_id>/config
         var parts = topic.Split('/');
         var p = prefix.Split('/').Length;
@@ -78,10 +83,10 @@ public static partial class HaDiscovery
 
         var baseTopic = Str(cfg, "~");
         // Topics come from an untrusted payload: a wildcard would subscribe us to unrelated traffic (or all of it).
-        var invalidTopic = false;
+        string? invalidTopic = null;
         string? Checked(string? t)
         {
-            if (t is not null && !MqttTopic.IsValidTopic(t)) invalidTopic = true;
+            if (t is not null && !MqttTopic.IsValidTopic(t)) invalidTopic ??= t;
             return t;
         }
         string? Topic(string key)
@@ -119,7 +124,11 @@ public static partial class HaDiscovery
 
         var stateTopic = Topic("state_topic");
         var commandTopic = Topic("command_topic");
-        if (invalidTopic) return null;
+        if (invalidTopic is not null)
+        {
+            rejectedTopic = invalidTopic;
+            return null;
+        }
 
         var colorModes = (cfg["supported_color_modes"] as JsonArray)?.Select(n => n?.ToString()).ToHashSet() ?? [];
         var jsonSchema = Str(cfg, "schema") == "json";

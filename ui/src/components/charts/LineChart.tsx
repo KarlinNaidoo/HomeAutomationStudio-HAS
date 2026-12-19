@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react'
+import { formatDateTime, formatTime, formatWeekdayDay, zonedParts, zoneOffsetMs } from '../../lib/format'
 import { formatTick, niceTicks, useWidth } from './useSize'
 
 export interface Point {
@@ -14,6 +15,10 @@ interface Props {
   /** Step interpolation for on/off style series. */
   step?: boolean
   yDomain?: [number, number]
+  /** Fixed y-axis ticks (e.g. [0, 1] for on/off series) instead of computed ones. */
+  yTicks?: number[]
+  /** Label for a y-axis tick; defaults to a plain number. */
+  formatYTick?: (v: number) => string
   color?: string
 }
 
@@ -23,7 +28,7 @@ const PAD = { top: 12, right: 12, bottom: 24, left: 44 }
  * Single-series time chart: 2px line, 10% area wash, hairline grid, crosshair that snaps to
  * the nearest sample, and a tooltip that leads with the value.
  */
-export function LineChart({ points, label, formatValue, height = 200, step, yDomain, color = 'var(--series-1)' }: Props) {
+export function LineChart({ points, label, formatValue, height = 200, step, yDomain, yTicks, formatYTick = formatTick, color = 'var(--series-1)' }: Props) {
   const [ref, width] = useWidth<HTMLDivElement>()
   const [hover, setHover] = useState<number | null>(null)
 
@@ -32,7 +37,7 @@ export function LineChart({ points, label, formatValue, height = 200, step, yDom
     const t0 = points[0].t
     const t1 = points[points.length - 1].t === t0 ? t0 + 1 : points[points.length - 1].t
     const vs = points.map((p) => p.v)
-    const ticks = yDomain ? niceTicks(yDomain[0], yDomain[1]) : niceTicks(Math.min(0, ...vs) < 0 ? Math.min(...vs) : Math.min(...vs), Math.max(...vs))
+    const ticks = yTicks?.length ? yTicks : yDomain ? niceTicks(yDomain[0], yDomain[1]) : niceTicks(Math.min(0, ...vs) < 0 ? Math.min(...vs) : Math.min(...vs), Math.max(...vs))
     const y0 = Math.min(ticks[0], yDomain?.[0] ?? Infinity)
     const y1 = Math.max(ticks[ticks.length - 1], yDomain?.[1] ?? -Infinity)
     const iw = Math.max(10, width - PAD.left - PAD.right)
@@ -50,7 +55,7 @@ export function LineChart({ points, label, formatValue, height = 200, step, yDom
     const area = `${d}V${y(y0)}H${x(points[0].t)}Z`
     const xTicks = timeTicks(t0, t1, Math.max(2, Math.floor(iw / 90)))
     return { x, y, d, area, ticks, xTicks, y0, iw, ih, span: t1 - t0 }
-  }, [points, width, height, step, yDomain])
+  }, [points, width, height, step, yDomain, yTicks])
 
   if (!model) {
     return (
@@ -85,7 +90,7 @@ export function LineChart({ points, label, formatValue, height = 200, step, yDom
           <g key={t}>
             <line className="grid" x1={PAD.left} x2={PAD.left + model.iw} y1={model.y(t)} y2={model.y(t)} />
             <text className="tick" x={PAD.left - 8} y={model.y(t)} dy="0.32em" textAnchor="end">
-              {formatTick(t)}
+              {formatYTick(t)}
             </text>
           </g>
         ))}
@@ -132,32 +137,29 @@ export function LineChart({ points, label, formatValue, height = 200, step, yDom
 
 const HOUR = 3_600_000
 
-/** Ticks on round local times (whole hours, local midnight), not UTC multiples. */
+/** Ticks on round times in the hub's time zone (whole hours, local midnight), not UTC multiples. */
 export function timeTicks(t0: number, t1: number, count: number): number[] {
   const span = t1 - t0
   const steps = [5, 10, 15, 30, 60, 120, 180, 360, 720, 1440, 2880].map((m) => m * 60_000)
   const step = steps.find((s) => span / s <= count) ?? steps[steps.length - 1]
-  const offset = -new Date(t0).getTimezoneOffset() * 60_000
+  const offset = zoneOffsetMs(t0)
   const ticks: number[] = []
   for (let t = Math.ceil((t0 + offset) / step) * step - offset; t <= t1; t += step) ticks.push(t)
   return ticks
 }
 
 const isMidnight = (t: number) => {
-  const d = new Date(t)
-  return d.getHours() === 0 && d.getMinutes() === 0
+  const p = zonedParts(t)
+  return p.hour === 0 && p.minute === 0
 }
 
 /** Times for short ranges; a day ("Thu 18") at midnight once the range spans a day; dates only beyond ~1.5 days. */
 export function tickLabel(t: number, span: number): string {
-  const d = new Date(t)
-  if (span > 36 * HOUR) return d.toLocaleDateString([], { weekday: 'short', day: 'numeric' })
-  if (span > 12 * HOUR && isMidnight(t)) return d.toLocaleDateString([], { weekday: 'short', day: 'numeric' })
-  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+  if (span > 36 * HOUR) return formatWeekdayDay(t)
+  if (span > 12 * HOUR && isMidnight(t)) return formatWeekdayDay(t)
+  return formatTime(t)
 }
 
 function tooltipTime(t: number, span: number): string {
-  const d = new Date(t)
-  const time = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-  return span > 12 * HOUR ? `${d.toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' })} ${time}` : time
+  return span > 12 * HOUR ? formatDateTime(t) : formatTime(t)
 }

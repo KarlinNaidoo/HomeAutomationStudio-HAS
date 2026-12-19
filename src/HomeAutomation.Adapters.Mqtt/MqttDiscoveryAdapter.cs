@@ -12,8 +12,9 @@ namespace HomeAutomation.Adapters.Mqtt;
 /// Adapter for devices that announce themselves with MQTT discovery messages: ESPHome first,
 /// and anything else speaking the same format (Tasmota with SetOption19, Zigbee2MQTT, OpenMQTTGateway...).
 /// Entities that share a device identifier are merged into one device.
-/// Devices without an availability topic are marked offline after <c>staleAfter</c> without any message
-/// (default 10 minutes; zero or negative disables it) and come back online with their next message.
+/// Devices without an availability topic that report state are flagged <i>stale</i> after <c>staleAfter</c> without any
+/// message (default 10 minutes; zero or negative disables it) until their next message. Stale is advisory: the device
+/// stays online and accepts commands; only its availability topic (LWT) takes it offline.
 /// </summary>
 public sealed class MqttDiscoveryAdapter(IMqttConnection mqtt, string discoveryPrefix = "homeassistant", TimeSpan? staleAfter = null, TimeProvider? time = null)
     : IDeviceAdapter
@@ -42,28 +43,63 @@ public sealed class MqttDiscoveryAdapter(IMqttConnection mqtt, string discoveryP
         }
     }
 
-    /// <summary>Marks devices without an availability topic offline when they have been silent for too long.</summary>
+    /// <summary>
+    /// Flags devices stale when they have been silent for too long. Only devices that are expected to talk qualify:
+    /// at least one state topic and no availability topic (a device with an LWT reports its own availability, and one
+    /// with only command topics never sends anything).
+    /// </summary>
     public async Task CheckStaleAsync()
     {
         if (_ctx is null || _staleAfter <= TimeSpan.Zero) return;
         var now = _time.GetUtcNow();
         foreach (var device in _devices.Values)
         {
-            bool goOffline;
+            bool goStale;
             lock (device)
             {
-                goOffline = !device.Stale && !device.Entities.Values.Any(e => e.Availability.Count > 0)
-                            && now - device.LastMessage >= _staleAfter;
-                if (goOffline) device.Stale = true;
+                goStale = !device.Stale && !device.Forgotten
+                          && device.Entities.Values.Any(e => e.StateTopic is not null)
+                          && !device.Entities.Values.Any(e => e.Availability.Count > 0)
+                          && now - device.LastMessage >= _staleAfter;
+                if (goStale) device.Stale = true;
             }
-            if (!goOffline) continue;
+            if (!goStale) continue;
             try
             {
-                _ctx.Logger.LogInformation("No message from {Device} for {Minutes:F0} min; marking it offline", device.Id, _staleAfter.TotalMinutes);
-                await _ctx.AvailabilityChangedAsync(device.Id, false).ConfigureAwait(false);
+                _ctx.Logger.LogInformation("No message from {Device} for {Minutes:F0} min; flagging it stale", device.Id, _staleAfter.TotalMinutes);
+                await _ctx.StaleChangedAsync(device.Id, true).ConfigureAwait(false);
             }
-            catch (Exception ex) { _ctx.Logger.LogWarning(ex, "Marking {Device} offline failed", device.Id); }
+            catch (Exception ex) { _ctx.Logger.LogWarning(ex, "Flagging {Device} stale failed", device.Id); }
         }
+    }
+
+    /// <summary>The device was forgotten: its next message announces it again (as a new device).</summary>
+    public Task ForgetAsync(string deviceId, CancellationToken cancellationToken)
+    {
+        if (_devices.TryGetValue(deviceId, out var device))
+            lock (device) device.Forgotten = true;
+        return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// Records a message from the device: clears the stale flag and re-announces a forgotten device.
+    /// Returns false if the device is unknown.
+    /// </summary>
+    private async Task<bool> SeenAsync(string deviceId)
+    {
+        if (!_devices.TryGetValue(deviceId, out var dev)) return false;
+        bool wasStale, wasForgotten;
+        lock (dev)
+        {
+            dev.LastMessage = _time.GetUtcNow();
+            wasStale = dev.Stale;
+            wasForgotten = dev.Forgotten;
+            dev.Stale = false;
+            dev.Forgotten = false;
+        }
+        if (wasForgotten) await _ctx!.DeviceDiscoveredAsync(BuildDescriptor(dev)).ConfigureAwait(false);
+        else if (wasStale) await _ctx!.StaleChangedAsync(deviceId, false).ConfigureAwait(false);
+        return true;
     }
 
     public static string DeviceIdFor(string deviceKey) => $"{AdapterId}:{deviceKey}";
@@ -80,10 +116,14 @@ public sealed class MqttDiscoveryAdapter(IMqttConnection mqtt, string discoveryP
             return;
         }
 
-        var entity = HaDiscovery.Parse(discoveryPrefix, msg.Topic, msg.PayloadText);
+        var entity = HaDiscovery.Parse(discoveryPrefix, msg.Topic, msg.PayloadText, out var rejectedTopic);
         if (entity is null)
         {
-            ctx.Logger.LogDebug("Ignoring unsupported discovery message on {Topic}", msg.Topic);
+            if (rejectedTopic is not null)
+                ctx.Logger.LogWarning("Ignoring discovery message on {Topic}: topic '{Rejected}' contains a wildcard (+ or #), NUL or is empty",
+                    msg.Topic, rejectedTopic);
+            else
+                ctx.Logger.LogDebug("Ignoring unsupported discovery message on {Topic}", msg.Topic);
             return;
         }
 
@@ -93,14 +133,15 @@ public sealed class MqttDiscoveryAdapter(IMqttConnection mqtt, string discoveryP
         {
             device.Entities[entity.ObjectId] = entity;
             device.ConfigTopics[msg.Topic] = entity.ObjectId;
+            device.Forgotten = false; // announcing itself again
         }
 
         foreach (var (topic, online, offline) in entity.Availability)
-            await RouteAsync(topic, $"{deviceId}|avail", payload =>
+            await RouteAsync(topic, $"{deviceId}|avail", async payload =>
             {
-                if (payload == online) return ctx.AvailabilityChangedAsync(deviceId, true).AsTask();
-                if (payload == offline) return ctx.AvailabilityChangedAsync(deviceId, false).AsTask();
-                return Task.CompletedTask;
+                if (payload != online && payload != offline) return;
+                if (!await SeenAsync(deviceId).ConfigureAwait(false)) return;
+                await ctx.AvailabilityChangedAsync(deviceId, payload == online).ConfigureAwait(false);
             }).ConfigureAwait(false);
 
         await ctx.DeviceDiscoveredAsync(BuildDescriptor(device)).ConfigureAwait(false);
@@ -154,15 +195,9 @@ public sealed class MqttDiscoveryAdapter(IMqttConnection mqtt, string discoveryP
     private async Task OnStateAsync(string deviceId, DiscoveredEntity e, string payload)
     {
         if (!_devices.TryGetValue(deviceId, out var dev)) return;
-        bool wasStale;
         lock (dev)
-        {
             if (!dev.Entities.TryGetValue(e.ObjectId, out var current) || current != e) return;
-            dev.LastMessage = _time.GetUtcNow();
-            wasStale = dev.Stale;
-            dev.Stale = false;
-        }
-        if (wasStale) await _ctx!.AvailabilityChangedAsync(deviceId, true).ConfigureAwait(false);
+        if (!await SeenAsync(deviceId).ConfigureAwait(false)) return;
         var changes = ParseState(e, payload);
         if (changes.Count > 0) await _ctx!.StateChangedAsync(deviceId, changes).ConfigureAwait(false);
     }
@@ -334,6 +369,8 @@ public sealed class MqttDiscoveryAdapter(IMqttConnection mqtt, string discoveryP
         public string Id { get; } = id;
         public DateTimeOffset LastMessage { get; set; }
         public bool Stale { get; set; }
+        /// <summary>Forgotten by the user; re-announced on its next message.</summary>
+        public bool Forgotten { get; set; }
         public Dictionary<string, DiscoveredEntity> Entities { get; } = new(StringComparer.Ordinal);
         public Dictionary<string, string> ConfigTopics { get; } = new(StringComparer.Ordinal);
     }

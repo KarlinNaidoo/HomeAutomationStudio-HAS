@@ -1,5 +1,6 @@
-import { componentLabel, deviceIcon, deviceSummary, formatValue, isAirTemperature, primaryToggle, readingCapabilities, wifiSignal } from '../lib/devices'
-import { formatDecimal, formatMoney, formatNumber, formatPower } from '../lib/format'
+import { componentLabel, deviceIcon, deviceSummary, formatValue, isAirTemperature, primaryToggle, readingCapabilities, staleHint, wifiSignal } from '../lib/devices'
+import { ACTIVITY_ICON } from '../lib/homeState'
+import { formatDecimal, formatMoney, formatNumber, formatPower, formatTemperature, formatTime } from '../lib/format'
 import type { HomeState } from '../lib/homeState'
 import { activityText, displayName, effectiveValue, isPending } from '../lib/homeState'
 import { Icon } from '../lib/icons'
@@ -11,7 +12,7 @@ import { LineChart } from './charts/LineChart'
 import { Switch } from './Controls'
 import { SignalBars } from './SignalBars'
 
-const activityIcon = { command: 'power', automation: 'flow', online: 'wifi', offline: 'alert', discovered: 'sparkle', error: 'alert' } as const
+const activityIcon = ACTIVITY_ICON
 
 function Kpi({ label, value, icon }: { label: string; value: string; icon: string }) {
   return (
@@ -83,7 +84,7 @@ export function HouseOverview({
               ) : (
                 <span>{activityText(home, a)}</span>
               )}
-              <time className="muted">{new Date(a.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</time>
+              <time className="muted">{formatTime(a.at)}</time>
             </li>
           ))}
         </ul>
@@ -116,7 +117,7 @@ function SensorChartInner({ home, deviceId, capabilityId, label, unit, color }: 
       {status === 'unavailable' ? (
         <p className="muted">History isn’t recording right now.</p>
       ) : (
-        <LineChart points={points} label={label} formatValue={(v) => `${formatNumber(v)} ${unit}`} height={140} color={color} />
+        <LineChart points={points} label={label} formatValue={(v) => `${unit.startsWith('°') ? formatTemperature(v) : formatNumber(v)} ${unit}`} height={140} color={color} />
       )}
     </section>
   )
@@ -184,7 +185,9 @@ export function RoomPanel({
                   </span>
                 </button>
                 {d.online && wifiSignal(d) !== undefined && <SignalBars dbm={wifiSignal(d)} showValue={false} />}
-                <span className={`pill ${d.online ? 'ok' : 'bad'}`}>{d.online ? 'Online' : 'Offline'}</span>
+                <span className={`pill ${!d.online ? 'bad' : staleHint(d) ? 'warn' : 'ok'}`} title={staleHint(d)}>
+                  {!d.online ? 'Offline' : staleHint(d) ? 'Quiet' : 'Online'}
+                </span>
                 {t && (
                   <Switch
                     small

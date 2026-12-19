@@ -57,7 +57,9 @@ public sealed class RecordingContext : IAdapterContext
     public ValueTask DeviceDiscoveredAsync(DeviceDescriptor descriptor) { lock (this) Discovered.Add(descriptor); return ValueTask.CompletedTask; }
     public ValueTask DeviceRemovedAsync(string deviceId) { lock (this) Removed.Add(deviceId); return ValueTask.CompletedTask; }
     public ValueTask StateChangedAsync(string deviceId, IReadOnlyDictionary<string, object?> changes) { lock (this) States.Add((deviceId, changes)); return ValueTask.CompletedTask; }
+    public readonly List<(string DeviceId, bool Stale)> StaleChanges = [];
     public ValueTask AvailabilityChangedAsync(string deviceId, bool online) { lock (this) Availability.Add((deviceId, online)); return ValueTask.CompletedTask; }
+    public ValueTask StaleChangedAsync(string deviceId, bool stale) { lock (this) StaleChanges.Add((deviceId, stale)); return ValueTask.CompletedTask; }
 }
 
 /// <summary>Manually advanced clock (timers only fire through explicit checks in these tests).</summary>

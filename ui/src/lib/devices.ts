@@ -1,4 +1,4 @@
-import { formatNumber, formatPower } from './format'
+import { formatNumber, formatPower, formatTemperature } from './format'
 import type { HomeState } from './homeState'
 import { displayName, effectiveValue, prettify } from './homeState'
 import type { Capability, DeviceDescriptor, DeviceSnapshot, StateValue } from './types'
@@ -63,8 +63,78 @@ export function friendlyLabel(name: string): string {
   return /[_]/.test(name) || name === name.toLowerCase() ? prettify(name) : name
 }
 
-export function componentLabel(home: Pick<HomeState, 'config'>, deviceId: string, component: string, fallback?: string): string {
-  return home.config.devices[deviceId]?.componentNames?.[component] ?? friendlyLabel(fallback ?? component)
+export function componentLabel(home: Partial<Pick<HomeState, 'config'>>, deviceId: string, component: string, fallback?: string): string {
+  return home.config?.devices[deviceId]?.componentNames?.[component] ?? friendlyLabel(fallback ?? component)
+}
+
+/** Everyday names for sensor classes. */
+const CLASS_NAMES: Record<string, string> = {
+  illuminance: 'Light level',
+  signal_strength: 'Wi-Fi signal',
+  temperature: 'Temperature',
+  humidity: 'Humidity',
+  pm25: 'PM2.5',
+  pm10: 'PM10',
+  carbon_dioxide: 'CO₂',
+  co2: 'CO₂',
+  power: 'Power',
+  energy: 'Energy',
+  voltage: 'Voltage',
+  current: 'Current',
+  pressure: 'Pressure',
+  battery: 'Battery',
+  motion: 'Motion',
+  occupancy: 'Occupancy',
+  presence: 'Presence',
+  door: 'Door',
+  window: 'Window',
+}
+
+export function classLabel(deviceClass: string): string {
+  return CLASS_NAMES[deviceClass] ?? friendlyLabel(deviceClass)
+}
+
+const isUptime = (c: Capability) => c.component === 'uptime' || (c.deviceClass === 'duration' && c.unit === 's')
+
+/**
+ * What to call one value of a device in charts and lists: "Uptime" (not "Duration"), "Light level"
+ * (not "Illuminance"), else the component's name ("Pipe temperature") or its sensor class.
+ */
+export function capabilityName(home: Partial<Pick<HomeState, 'config'>>, d: DeviceSnapshot, c: Capability): string {
+  if (isUptime(c)) return 'Uptime'
+  if (c.deviceClass === 'signal_strength' || c.component === 'wifi_signal') return 'Wi-Fi signal'
+  const named = home.config?.devices[d.descriptor.id]?.componentNames?.[c.component] ?? d.descriptor.metadata?.[`name.${c.component}`]
+  if (named) return friendlyLabel(named)
+  if (c.kind === 'measurement' && c.deviceClass) {
+    // A raw component id that only repeats the class ("temp", "illuminance", "sensor") says less than the class name.
+    const generic = new Set([...c.deviceClass.toLowerCase().split('_'), 'temp', 'hum', 'lux', 'sensor', 'value', 'measurement', 'illuminance'])
+    const rest = c.component.toLowerCase().split(/[_\s-]+/).filter((w) => w && !generic.has(w))
+    if (rest.length === 0) return classLabel(c.deviceClass)
+  }
+  return componentLabel(home, d.descriptor.id, c.component)
+}
+
+/** capabilityName for a list of values, made unique ignoring case ("Lounge presence" twice -> once each, told apart). */
+export function capabilityNames(home: Partial<Pick<HomeState, 'config'>>, d: DeviceSnapshot, caps: Capability[]): Map<string, string> {
+  const names = new Map(caps.map((c) => [c.id, capabilityName(home, d, c)]))
+  const seen = new Map<string, string>()
+  for (const c of caps) {
+    const name = names.get(c.id)!
+    const key = name.toLowerCase()
+    const first = seen.get(key)
+    if (first === undefined) {
+      seen.set(key, name)
+      continue
+    }
+    // Same name, different case or source: keep one spelling, and tell them apart by what they measure.
+    const extra = c.deviceClass ? classLabel(c.deviceClass).toLowerCase() : c.kind === 'on_off' ? 'switch' : c.unit ?? c.kind.replace('_', ' ')
+    names.set(c.id, key.includes(extra.toLowerCase()) ? `${first} (${c.unit ?? c.kind.replace('_', ' ')})` : `${first} ${extra}`)
+  }
+  return names
+}
+
+export function isTemperature(c: Capability): boolean {
+  return c.kind === 'measurement' && (c.deviceClass === 'temperature' || !!c.unit?.startsWith('°'))
 }
 
 /** Temperatures of water, pipes, geysers and tanks are not room temperatures. */
@@ -124,6 +194,7 @@ export function formatValue(c: Capability, v: StateValue | undefined): string {
       if (typeof v !== 'number') return String(v)
       if (c.unit === 'W') return formatPower(v)
       if (c.deviceClass === 'duration' && c.unit === 's') return formatUptime(v)
+      if (isTemperature(c)) return `${formatTemperature(v)}${c.unit ? (c.unit.startsWith('°') ? c.unit : ` ${c.unit}`) : '°'}`
       return `${formatNumber(v)}${c.unit ? (c.unit.startsWith('°') ? c.unit : ` ${c.unit}`) : ''}`
     default:
       return String(v)
@@ -137,8 +208,58 @@ export function idleWord(deviceClass?: string) {
   return deviceClass === 'motion' ? 'Clear' : deviceClass === 'door' || deviceClass === 'window' ? 'Closed' : 'Clear'
 }
 
-/** One-line status for a tile, e.g. "On · 80%", "21.5 °C · Clear", "3.0 kW". */
-export function deviceSummary(home: Pick<HomeState, 'devices' | 'pending'>, d: DeviceSnapshot): string {
+/** "Door: Open", "Motion: Detected", "Front door: Closed". */
+export function labelledBinary(home: Partial<Pick<HomeState, 'config'>>, d: DeviceSnapshot, c: Capability, v: StateValue | undefined): string {
+  const dc = c.deviceClass ?? ''
+  const comp = componentLabel(home, d.descriptor.id, c.component, d.descriptor.metadata?.[`name.${c.component}`])
+  const generic = !comp || comp.toLowerCase() === dc || comp.toLowerCase() === 'binary sensor'
+  const label = generic ? (dc ? classLabel(dc) : 'State') : comp
+  const value = v === undefined || v === null ? '–' : dc === 'motion' ? (v === true ? 'Detected' : 'Clear') : formatValue(c, v)
+  return `${label}: ${value}`
+}
+
+/** Short temperature for tiles: "21,6°". */
+const shortTemp = (v: StateValue | undefined) => (typeof v === 'number' ? `${formatTemperature(v)}°` : '–')
+
+/**
+ * A sensor's readings in one line. Values of the same kind are labelled so they can be told apart
+ * ("Air 21,6° · Pipe 47,4°"); a single value of each kind is not ("21,6° · 55%").
+ */
+export function readingsSummary(home: Pick<HomeState, 'devices' | 'pending'> & Partial<Pick<HomeState, 'config'>>, d: DeviceSnapshot, max = 2): string {
+  const id = d.descriptor.id
+  const caps = readingCapabilities(d).filter((c) => c.kind === 'measurement')
+  const classCount = new Map<string, number>()
+  for (const c of caps) classCount.set(c.deviceClass ?? c.unit ?? '', (classCount.get(c.deviceClass ?? c.unit ?? '') ?? 0) + 1)
+  return caps
+    .slice(0, max)
+    .map((c) => {
+      const v = effectiveValue(home, id, c.id)
+      const text = isTemperature(c) ? shortTemp(v) : formatValue(c, v)
+      if ((classCount.get(c.deviceClass ?? c.unit ?? '') ?? 0) < 2) return text
+      return `${shortPart(componentLabel(home, id, c.component, d.descriptor.metadata?.[`name.${c.component}`]), c.deviceClass)} ${text}`
+    })
+    .join(' · ')
+}
+
+/** "Air temperature" -> "Air", "Pipe temp" -> "Pipe": the part that tells two readings apart. */
+function shortPart(label: string, deviceClass?: string): string {
+  const words = [deviceClass ?? '', 'temperature', 'temp', 'humidity', 'sensor'].filter(Boolean).map((w) => w.toLowerCase().replace(/_/g, ' '))
+  let out = label
+  for (const w of words) out = out.replace(new RegExp(`\\b${w}\\b`, 'ig'), '')
+  out = out.replace(/\s+/g, ' ').trim()
+  return out ? out.charAt(0).toUpperCase() + out.slice(1) : label
+}
+
+/** Minutes since the hub last heard from a stale device, as "not heard from in 12 min"; undefined when not stale. */
+export function staleHint(d: DeviceSnapshot, now = Date.now()): string | undefined {
+  if (!d.stale || !d.online) return undefined
+  const s = Math.max(0, Math.round((now - new Date(d.lastSeen).getTime()) / 1000))
+  const span = s < 60 ? `${s} s` : s < 3600 ? `${Math.floor(s / 60)} min` : s < 86400 ? `${Math.floor(s / 3600)} h` : `${Math.floor(s / 86400)} d`
+  return `Not heard from in ${span}`
+}
+
+/** One-line status for a tile, e.g. "On · 80%", "Door: Open", "Air 21,6° · Pipe 47,4°", "3,0 kW". */
+export function deviceSummary(home: Pick<HomeState, 'devices' | 'pending'> & Partial<Pick<HomeState, 'config'>>, d: DeviceSnapshot): string {
   if (!d.online) return 'Offline'
   const id = d.descriptor.id
   const caps = d.descriptor.capabilities
@@ -149,6 +270,14 @@ export function deviceSummary(home: Pick<HomeState, 'devices' | 'pending'>, d: D
     const on = primaryToggle(d)
     const onText = on ? formatValue(on, val(on)) : ''
     return [onText, formatValue(p, val(p))].filter(Boolean).join(' · ')
+  }
+  // Sensors lead with their main state ("Door: Open"), even if the board also has a switch (a status LED).
+  const binaries = readingCapabilities(d).filter((c) => c.kind === 'binary_state')
+  const isLight = caps.some((c) => c.kind === 'brightness' || c.kind === 'color_rgb')
+  if (binaries.length > 0 && !isLight) {
+    const parts = binaries.slice(0, 2).map((c) => labelledBinary(home, d, c, val(c)))
+    const reading = readingsSummary(home, d, 1)
+    return [...parts, reading].filter(Boolean).slice(0, 2).join(' · ')
   }
   const toggles = caps.filter((c) => c.kind === 'on_off')
   if (toggles.length > 1) {
@@ -161,10 +290,7 @@ export function deviceSummary(home: Pick<HomeState, 'devices' | 'pending'>, d: D
     if (on && bri && typeof val(bri) === 'number') return `On · ${Math.round(val(bri) as number)}%`
     return on ? 'On' : 'Off'
   }
-  const readings = caps
-    .filter((c) => (c.kind === 'measurement' && c.deviceClass !== 'signal_strength') || c.kind === 'binary_state')
-    .slice(0, 2)
-  return readings.map((c) => formatValue(c, val(c))).join(' · ') || 'Ready'
+  return readingsSummary(home, d) || 'Ready'
 }
 
 /** Colour glow for lights that are on (their colour, or warm white). */
@@ -243,6 +369,6 @@ export function chipReading(home: Pick<HomeState, 'devices' | 'pending'>, d: Dev
   const first = caps.find((c) => c.deviceClass === 'temperature') ?? caps.find((c) => c.kind === 'measurement') ?? caps[0]
   if (!first) return undefined
   const v = effectiveValue(home, id, first.id)
-  if (first.kind === 'measurement' && typeof v === 'number' && first.deviceClass === 'temperature') return `${formatNumber(v)}°`
+  if (typeof v === 'number' && isTemperature(first)) return `${formatTemperature(v)}°`
   return formatValue(first, v)
 }

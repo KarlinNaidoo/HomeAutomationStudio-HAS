@@ -69,6 +69,12 @@ public sealed class HomeConfigApiTests : IAsyncLifetime
         Assert.Equal("Workshop", room.GetProperty("name").GetString());
         Assert.Equal("car", room.GetProperty("icon").GetString());
         Assert.Equal(HttpStatusCode.BadRequest, (await _http.PutAsJsonAsync("/api/rooms/x", new { name = " " })).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await _http.PutAsJsonAsync("/api/rooms/x", new { name = "KITCHEN" })).StatusCode);   // duplicate
+        Assert.Equal(HttpStatusCode.BadRequest, (await _http.PutAsJsonAsync("/api/rooms/x", new { name = new string('a', 61) })).StatusCode);
+        var order = (await (await _http.PutAsJsonAsync("/api/rooms/shed", new { name = "Shed" })).Content.ReadFromJsonAsync<JsonElement>()).GetProperty("order").GetInt32();
+        var home0 = await _http.GetFromJsonAsync<JsonElement>("/api/home");
+        Assert.Equal(home0.GetProperty("rooms").EnumerateArray().Max(r => r.GetProperty("order").GetInt32()), order);
+        Assert.Equal(HttpStatusCode.OK, (await _http.PutAsJsonAsync("/api/rooms/shed", new { name = "shed" })).StatusCode);   // same room, new case
 
         await _http.PatchAsJsonAsync("/api/devices/tasmota:DC4F22A1B2C3", new { roomId = "garage" });
         Assert.Equal(HttpStatusCode.NoContent, (await _http.DeleteAsync("/api/rooms/garage")).StatusCode);
@@ -122,6 +128,9 @@ public sealed class HomeConfigApiTests : IAsyncLifetime
         Assert.Equal("Beach House", s.GetProperty("homeName").GetString());   // missing fields keep their value
         Assert.Equal(3.1, s.GetProperty("tariffPerKwh").GetDouble());
         Assert.Equal(HttpStatusCode.BadRequest, (await _http.PutAsJsonAsync("/api/home/settings", new { timeZone = "Mars/Olympus" })).StatusCode);
+        // Windows ids are stored as IANA ids, which the analytics service understands.
+        res = await _http.PutAsJsonAsync("/api/home/settings", new { timeZone = "South Africa Standard Time" });
+        Assert.Equal("Africa/Johannesburg", (await res.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("timeZone").GetString());
         Assert.Equal(HttpStatusCode.BadRequest, (await _http.PutAsJsonAsync("/api/home/settings", new { homeName = "  " })).StatusCode);
         Assert.Equal("Beach House", (await _http.GetFromJsonAsync<JsonElement>("/api/home")).GetProperty("settings").GetProperty("homeName").GetString());
     }

@@ -41,6 +41,7 @@ export function errorMessage(body: unknown): string | undefined {
 }
 
 const enc = encodeURIComponent
+let inflightAutomations: Promise<AutomationRule[]> | undefined
 
 export const api = {
   sendCommand: (deviceId: string, capability: string, value: StateValue) =>
@@ -49,7 +50,7 @@ export const api = {
       body: JSON.stringify({ capability, value }),
     }),
   home: () => call<HomeConfig>('/api/home'),
-  saveSettings: (s: HomeSettings) => call<HomeSettings>('/api/home/settings', { method: 'PUT', body: JSON.stringify(s) }),
+  saveSettings: (s: HomeSettings & { clearLocation?: boolean }) => call<HomeSettings>('/api/home/settings', { method: 'PUT', body: JSON.stringify(s) }),
   saveRoom: (room: Pick<Room, 'id' | 'name' | 'icon'> & { order?: number }) =>
     call<Room>(`/api/rooms/${enc(room.id)}`, { method: 'PUT', body: JSON.stringify(room) }),
   deleteRoom: (id: string) => call<void>(`/api/rooms/${enc(id)}`, { method: 'DELETE' }),
@@ -63,8 +64,23 @@ export const api = {
     ),
   mqttTraffic: (after = 0) => call<{ capacity: number; messages: MqttTrafficEntry[] }>(`/api/mqtt/traffic?after=${after}`),
   energy: (days = 7) => call<EnergySummary>(`/api/energy/summary?days=${days}`),
-  automations: () => call<AutomationRule[]>('/api/automations'),
-  saveAutomation: (rule: AutomationRule) =>
-    call<AutomationRule>(`/api/automations/${enc(rule.id)}`, { method: 'PUT', body: JSON.stringify(rule) }),
+  /** Concurrent callers share one request. */
+  automations: () => {
+    inflightAutomations ??= call<AutomationRule[]>('/api/automations').finally(() => {
+      inflightAutomations = undefined
+    })
+    return inflightAutomations
+  },
+  saveAutomation: (rule: AutomationRule) => {
+    // lastRunAt and missingDevices are the hub's to report, not ours to send.
+    const { lastRunAt: _l, missingDevices: _m, ...body } = rule
+    return call<AutomationRule>(`/api/automations/${enc(rule.id)}`, { method: 'PUT', body: JSON.stringify(body) })
+  },
+  /** Automations that use a device ([] when the hub doesn't offer this yet). */
+  deviceUsages: (id: string) =>
+    call<{ id: string; name: string }[]>(`/api/devices/${enc(id)}/usages`).catch((e) => {
+      if (e instanceof ApiError && (e.status === 404 || e.status === 405)) return []
+      throw e
+    }),
   deleteAutomation: (id: string) => call<void>(`/api/automations/${enc(id)}`, { method: 'DELETE' }),
 }

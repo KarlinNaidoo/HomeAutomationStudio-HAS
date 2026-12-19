@@ -272,17 +272,12 @@ public sealed class MqttConnection : IMqttConnection, IAsyncDisposable
 public static class MqttTopic
 {
     /// <summary>
-    /// True for a concrete topic we may subscribe to or publish on: no wildcards (+, #), no empty levels and no NUL.
+    /// True for a concrete topic we may subscribe to or publish on: not empty, no wildcards (+, #) and no NUL.
     /// Topics from discovery payloads are untrusted; a "#" there would subscribe to all traffic on the broker.
+    /// Empty levels ("a//b", "/a", "a/") are legal MQTT topics and some devices use them, so they are allowed.
     /// </summary>
     public static bool IsValidTopic(string? topic)
-    {
-        if (string.IsNullOrEmpty(topic) || topic.Length > 65535) return false;
-        if (topic.AsSpan().IndexOfAny('+', '#', '\0') >= 0) return false;
-        foreach (var level in topic.Split('/'))
-            if (level.Length == 0) return false;
-        return true;
-    }
+        => !string.IsNullOrEmpty(topic) && topic.Length <= 65535 && topic.AsSpan().IndexOfAny('+', '#', '\0') < 0;
 
     /// <summary>MQTT topic filter matching with + and # wildcards.</summary>
     public static bool Matches(string filter, string topic)

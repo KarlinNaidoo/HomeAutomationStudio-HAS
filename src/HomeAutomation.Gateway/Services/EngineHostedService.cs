@@ -31,6 +31,8 @@ public sealed class EngineHostedService(
 
     public async Task StopAsync(CancellationToken cancellationToken)
     {
+        // Automations first: no rule may start commands on adapters that are being torn down.
+        automations.Dispose();
         await engine.DisposeAsync();
         await mqtt.DisposeAsync();
     }

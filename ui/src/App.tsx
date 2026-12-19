@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { HomeState } from './lib/homeState'
+import { setTimeZone } from './lib/format'
 import type { StateValue } from './lib/types'
 import { useHome, type LinkStatus } from './lib/useHome'
 import { Shell, type Page } from './components/Shell'
@@ -15,14 +16,14 @@ import { NetworkPage } from './pages/NetworkPage'
 const PAGES: Page[] = ['home', 'devices', 'energy', 'network', 'automations', 'activity', 'settings']
 
 export default function App() {
-  const { home, status, command, removeDevice, refreshAutomations } = useHome()
+  const { home, status, command, removeDevice, automationsChanged } = useHome()
   return (
     <HomeView
       home={home}
       status={status}
       onCommand={(d, c, v) => void command(d, c, v).catch(() => {})}
       onDeviceForgotten={removeDevice}
-      onAutomationsChanged={refreshAutomations}
+      onAutomationsChanged={automationsChanged}
     />
   )
 }
@@ -45,6 +46,8 @@ export function HomeView({
   onDeviceForgotten?: (deviceId: string) => void
   onAutomationsChanged?: () => void
 }) {
+  // Every date and time is shown in the hub's time zone (set before children render).
+  setTimeZone(home.config.settings.timeZone)
   const [page, setPage] = useState<Page>(pageFromHash)
   const [openId, setOpenId] = useState<string | null>(null)
   const [theme, setTheme] = useState<'dark' | 'light'>(() => (localStorage.getItem('has-theme') as 'dark' | 'light') ?? 'dark')

@@ -92,6 +92,21 @@ public sealed class HomeEngine : IAsyncDisposable
         }
     }
 
+    /// <summary>Forgets a device: its adapter drops it (so it can re-announce as new) and it leaves the registry.</summary>
+    public async Task<bool> ForgetDeviceAsync(string deviceId, CancellationToken ct = default)
+    {
+        var adapterId = Registry.Get(deviceId)?.Descriptor.AdapterId ?? deviceId.Split(':')[0];
+        if (_adapters.TryGetValue(adapterId, out var adapter))
+        {
+            try { await adapter.ForgetAsync(deviceId, ct).ConfigureAwait(false); }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogWarning(ex, "Adapter {Adapter} failed to forget {Device}", adapterId, deviceId);
+            }
+        }
+        return Registry.Remove(deviceId);
+    }
+
     public IReadOnlyDictionary<string, AdapterHealth> Health()
     {
         var result = new Dictionary<string, AdapterHealth>();
@@ -141,6 +156,12 @@ public sealed class HomeEngine : IAsyncDisposable
         public ValueTask AvailabilityChangedAsync(string deviceId, bool online)
         {
             engine.Registry.SetAvailability(deviceId, online);
+            return ValueTask.CompletedTask;
+        }
+
+        public ValueTask StaleChangedAsync(string deviceId, bool stale)
+        {
+            engine.Registry.SetStale(deviceId, stale);
             return ValueTask.CompletedTask;
         }
     }

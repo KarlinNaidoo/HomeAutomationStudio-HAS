@@ -22,8 +22,11 @@ public sealed record DeviceDescriptor
 }
 
 /// <summary>Immutable snapshot of a device's live state.</summary>
+/// <param name="Stale">Advisory: the device has been silent for longer than expected. It stays online (only its
+/// availability topic / LWT can take it offline) and still accepts commands.</param>
 public sealed record DeviceSnapshot(
     DeviceDescriptor Descriptor,
     bool Online,
     DateTimeOffset LastSeen,
-    IReadOnlyDictionary<string, object?> State);
+    IReadOnlyDictionary<string, object?> State,
+    bool Stale = false);

@@ -42,11 +42,12 @@ describe('one number format (en-ZA)', () => {
 })
 
 describe('monthly estimate', () => {
-  it('averages over days with data, so 7- and 30-day views agree', () => {
+  it('averages over the days in the series, counting zero-use days', () => {
     const week: [string, number][] = [['d1', 0], ['d2', 0], ['d3', 0], ['d4', 0], ['d5', 2], ['d6', 4], ['d7', 3]]
-    const month: [string, number][] = [...Array.from({ length: 23 }, (_, i) => [`m${i}`, 0] as [string, number]), ...week]
-    expect(monthlyEstimateKwh(week)).toBeCloseTo(90)
-    expect(monthlyEstimateKwh(month)).toBeCloseTo(monthlyEstimateKwh(week))
+    // 9 kWh over 7 days of data (4 of them with no use) -> 9 / 7 * 30.
+    expect(monthlyEstimateKwh(week)).toBeCloseTo((9 / 7) * 30)
+    // Days missing from the series (no data at all) don't drag the average down.
+    expect(monthlyEstimateKwh([['d5', 2], ['d6', 4], ['d7', 3]])).toBeCloseTo(90)
     expect(monthlyEstimateKwh([])).toBe(0)
   })
 })

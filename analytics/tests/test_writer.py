@@ -116,3 +116,39 @@ async def test_database_down_never_drops_rows_when_splitting():
     store.fail = False
     await w.flush()
     assert w.written == 15 and w.pending == 0
+
+
+async def test_cancelled_write_requeues_batch():
+    store = SlowStore()
+    w = BatchWriter(store, max_batch=10, max_delay=10)
+    w.add([row(i) for i in range(10)])
+    task = asyncio.create_task(w.flush())
+    await asyncio.sleep(0)  # flush is now awaiting the store
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    assert w.pending == 10 and store.rows_written == 0
+    await w.flush()
+    assert store.rows_written == 10
+
+
+async def test_api_flush_is_bounded_and_does_not_trigger_row_fallback():
+    store = FlakyStore()
+    w = BatchWriter(store, max_batch=5, max_delay=10, max_attempts=2)
+    w.add([row(i) for i in range(12)])
+    for _ in range(5):
+        await w.flush(limit=w.pending, from_api=True)
+    assert store.calls == 5 and w.pending == 12  # one batch attempt each, never split row by row
+    store.fail = False
+    await w.flush(limit=7, from_api=True)
+    assert w.written == 7 and w.pending == 5
+
+
+def test_energy_step_rules():
+    from has_analytics.store import energy_step
+
+    assert energy_step(10, 12, 1) == 2
+    assert energy_step(10, 3, 1) == 3  # reset: counted 3 since
+    assert energy_step(10, 100, 1) == 0  # 90 kWh in an hour: implausible

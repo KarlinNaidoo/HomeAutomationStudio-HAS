@@ -1,4 +1,4 @@
-import { chipReading, deviceIcon, glowColor, primaryToggle } from '../lib/devices'
+import { chipReading, deviceIcon, glowColor, primaryToggle, staleHint } from '../lib/devices'
 import { formatDecimal, formatPower, plural } from '../lib/format'
 import type { HomeState } from '../lib/homeState'
 import { displayName, effectiveValue, isPending } from '../lib/homeState'
@@ -86,7 +86,11 @@ export function DeviceChip({ home, device, onOpen, onCommand }: Pick<Props, 'hom
         <Icon name={deviceIcon(device, home.config.devices[id]?.icon)} size={14} />
         <span className="chip-name">{name}</span>
         {reading && <span className="chip-value">{reading}</span>}
-        <i className={`dot${device.online ? '' : ' down'}`} aria-label={device.online ? 'Online' : 'Offline'} />
+        <i
+          className={`dot${!device.online ? ' down' : staleHint(device) ? ' stale' : ''}`}
+          aria-label={!device.online ? 'Offline' : (staleHint(device) ?? 'Online')}
+          title={staleHint(device)}
+        />
       </button>
       {toggle && (
         <Switch

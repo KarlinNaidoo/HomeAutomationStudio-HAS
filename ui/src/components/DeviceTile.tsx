@@ -1,4 +1,4 @@
-import { deviceIcon, deviceSummary, glowColor, primaryToggle, protocolLabel } from '../lib/devices'
+import { deviceIcon, deviceSummary, glowColor, primaryToggle, protocolLabel, staleHint } from '../lib/devices'
 import type { HomeState } from '../lib/homeState'
 import { displayName, effectiveValue, isPending } from '../lib/homeState'
 import { Icon } from '../lib/icons'
@@ -43,6 +43,7 @@ export function DeviceTile({ home, device, onOpen, onCommand }: Props) {
       <div className="tile-body">
         <h3>{name}</h3>
         <p className="tile-status">{deviceSummary(home, device)}</p>
+        {staleHint(device) && <small className="stale-hint">{staleHint(device)}</small>}
       </div>
       <span className="tile-proto">
         {!device.online && <i className="dot down" />}

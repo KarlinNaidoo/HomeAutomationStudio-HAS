@@ -98,4 +98,25 @@ public class DeviceRegistryTests
         Parallel.For(0, 10_000, i => reg.ApplyState("x:lamp", new Dictionary<string, object?> { ["power:measurement"] = (double)i }));
         Assert.IsType<double>(reg.Get("x:lamp")!.State["power:measurement"]);
     }
+
+    [Fact]
+    public async Task Stale_is_advisory_and_cleared_by_the_next_message()
+    {
+        using var bus = new InMemoryEventBus();
+        var reg = new DeviceRegistry(bus);
+        reg.Upsert(Lamp());
+        var events = await Collect(bus, () => reg.SetStale("x:lamp", true), 1);
+        var snap = reg.Get("x:lamp")!;
+        Assert.True(snap.Stale);
+        Assert.True(snap.Online);
+        var evt = Assert.IsType<AvailabilityChangedEvent>(Assert.Single(events));
+        Assert.True(evt.Online);
+        Assert.True(evt.Stale);
+
+        reg.ApplyState("x:lamp", new Dictionary<string, object?> { ["light:on_off"] = true });
+        Assert.False(reg.Get("x:lamp")!.Stale);
+        reg.SetStale("x:lamp", true);
+        reg.SetAvailability("x:lamp", true);   // an "online" availability message is a sign of life too
+        Assert.False(reg.Get("x:lamp")!.Stale);
+    }
 }

@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react'
-import { formatUptime, protocolLabel, uptimeSeconds, wifiSignal } from '../lib/devices'
-import { timeAgo } from '../lib/format'
+import { formatUptime, protocolLabel, staleHint, uptimeSeconds, wifiSignal } from '../lib/devices'
+import { formatTime, timeAgo } from '../lib/format'
 import type { HomeState } from '../lib/homeState'
 import { displayName } from '../lib/homeState'
 import { Icon } from '../lib/icons'
@@ -59,7 +59,10 @@ export function NetworkPage({ home, onOpen }: { home: HomeState; onOpen: (id: st
               <span>{d.online && up !== undefined ? formatUptime(up) : '–'}</span>
               <span className="muted">{timeAgo(d.lastSeen)}</span>
               <span>
-                <span className={`pill ${d.online ? 'ok' : 'bad'}`}>{d.online ? 'Online' : 'Offline'}</span>
+                <span className={`pill ${!d.online ? 'bad' : staleHint(d) ? 'warn' : 'ok'}`} title={staleHint(d)}>
+                  {!d.online ? 'Offline' : staleHint(d) ? 'Quiet' : 'Online'}
+                </span>
+                {staleHint(d) && <small className="stale-hint">{staleHint(d)}</small>}
               </span>
             </button>
           )
@@ -122,7 +125,7 @@ function Traffic({ home, devices, onOpen }: { home: HomeState; devices: DeviceSn
 function TrafficRow({ m, name, onOpen }: { m: MqttTrafficEntry; name?: string; onOpen?: () => void }) {
   return (
     <div className={`traffic-row ${m.direction}`}>
-      <time className="muted">{new Date(m.time).toLocaleTimeString()}</time>
+      <time className="muted">{formatTime(m.time, true)}</time>
       <span className={`dir ${m.direction}`} title={m.direction === 'in' ? 'Received by the hub' : 'Sent by the hub'}>
         {m.direction === 'in' ? '←' : '→'}
       </span>

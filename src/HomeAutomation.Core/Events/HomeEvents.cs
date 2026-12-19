@@ -11,6 +11,7 @@ namespace HomeAutomation.Core.Events;
 [JsonDerivedType(typeof(CommandIssuedEvent), "command_issued")]
 [JsonDerivedType(typeof(AutomationTriggeredEvent), "automation_triggered")]
 [JsonDerivedType(typeof(HomeConfigChangedEvent), "home_config_changed")]
+[JsonDerivedType(typeof(AutomationsChangedEvent), "automations_changed")]
 public abstract record HomeEvent
 {
     public DateTimeOffset Timestamp { get; init; } = DateTimeOffset.UtcNow;
@@ -22,9 +23,16 @@ public sealed record DeviceRemovedEvent(string DeviceId) : HomeEvent;
 /// <summary>Only the capabilities whose values actually changed are included.</summary>
 public sealed record StateChangedEvent(string DeviceId, IReadOnlyDictionary<string, object?> Changes) : HomeEvent;
 
-public sealed record AvailabilityChangedEvent(string DeviceId, bool Online) : HomeEvent;
+/// <summary>Online changed, or (with the same Online value) the advisory <see cref="Stale"/> flag changed.</summary>
+public sealed record AvailabilityChangedEvent(string DeviceId, bool Online) : HomeEvent
+{
+    public bool Stale { get; init; }
+}
 public sealed record CommandIssuedEvent(DeviceCommand Command, CommandResult Result, string Source) : HomeEvent;
 public sealed record AutomationTriggeredEvent(string AutomationId, string TriggerDeviceId) : HomeEvent;
 
 /// <summary>Rooms, device names/placement or home settings changed; clients refetch /api/home.</summary>
 public sealed record HomeConfigChangedEvent : HomeEvent;
+
+/// <summary>An automation was created, changed or deleted; clients refetch /api/automations.</summary>
+public sealed record AutomationsChangedEvent : HomeEvent;

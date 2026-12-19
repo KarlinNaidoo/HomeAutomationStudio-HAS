@@ -37,6 +37,8 @@ export interface DeviceSnapshot {
   online: boolean
   lastSeen: string
   state: Record<string, StateValue>
+  /** Online, but the hub hasn't heard from it for a while (see lastSeen). */
+  stale?: boolean
 }
 
 export type HomeEvent =
@@ -44,10 +46,12 @@ export type HomeEvent =
   | { type: 'device_added'; device: DeviceDescriptor; timestamp: string }
   | { type: 'device_removed'; deviceId: string; timestamp: string }
   | { type: 'state_changed'; deviceId: string; changes: Record<string, StateValue>; timestamp: string }
-  | { type: 'availability_changed'; deviceId: string; online: boolean; timestamp: string }
+  /** Also sent when only `stale` flips (online unchanged). */
+  | { type: 'availability_changed'; deviceId: string; online: boolean; stale?: boolean; timestamp: string }
   | { type: 'command_issued'; command: { deviceId: string; capabilityId: string; value?: StateValue }; result: { success: boolean; error?: string }; source: string; timestamp: string }
   | { type: 'automation_triggered'; automationId: string; triggerDeviceId: string; timestamp: string }
   | { type: 'home_config_changed'; timestamp: string }
+  | { type: 'automations_changed'; timestamp: string }
 
 export interface StateMatch {
   deviceId: string
@@ -57,14 +61,28 @@ export interface StateMatch {
   below?: number
 }
 
+/** What starts a rule: a device state, or (with `time` set) a time of day; then deviceId/capabilityId are empty. */
+export interface Trigger extends StateMatch {
+  /** "HH:mm", 24 h, in the hub's time zone. */
+  time?: string
+  /** 0 = Sunday ... 6 = Saturday; empty or missing = every day. */
+  days?: number[]
+  sun?: 'sunrise' | 'sunset'
+  offsetMinutes?: number
+}
+
 export interface AutomationRule {
   id: string
   name: string
   enabled: boolean
-  trigger: StateMatch
+  trigger: Trigger
   conditions: StateMatch[]
   actions: { deviceId: string; capabilityId: string; value: StateValue; delayMs?: number }[]
   cooldownMs: number
+  /** Read-only, from the hub. */
+  lastRunAt?: string | null
+  /** Read-only: devices the rule refers to that the hub no longer knows. */
+  missingDevices?: string[]
 }
 
 export interface Room {
@@ -88,6 +106,9 @@ export interface HomeSettings {
   tariffPerKwh: number
   currency: string
   timeZone: string
+  /** For sunrise/sunset automations; null or missing = not set. */
+  latitude?: number | null
+  longitude?: number | null
 }
 
 export interface HomeConfig {

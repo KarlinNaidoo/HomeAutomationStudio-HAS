@@ -60,6 +60,7 @@ public sealed class DeviceRegistry(IEventBus bus, TimeProvider? time = null)
         var now = _time.GetUtcNow();
         Dictionary<string, object?>? diff = null;
         var becameOnline = false;
+        var wasStale = false;
         lock (entry)
         {
             var snap = entry.Snapshot;
@@ -72,14 +73,16 @@ public sealed class DeviceRegistry(IEventBus bus, TimeProvider? time = null)
                 (diff ??= new())[key] = value;
             }
             becameOnline = !snap.Online;
+            wasStale = snap.Stale;
             entry.Snapshot = snap with
             {
                 State = diff is null ? snap.State : builder.ToImmutable(),
                 LastSeen = now,
                 Online = true,
+                Stale = false,
             };
         }
-        if (becameOnline) bus.Publish(new AvailabilityChangedEvent(deviceId, true) { Timestamp = now });
+        if (becameOnline || wasStale) bus.Publish(new AvailabilityChangedEvent(deviceId, true) { Timestamp = now });
         if (diff is null) return ImmutableDictionary<string, object?>.Empty;
         bus.Publish(new StateChangedEvent(deviceId, diff) { Timestamp = now });
         return diff;
@@ -91,10 +94,31 @@ public sealed class DeviceRegistry(IEventBus bus, TimeProvider? time = null)
         var now = _time.GetUtcNow();
         lock (entry)
         {
-            if (entry.Snapshot.Online == online) return;
-            entry.Snapshot = entry.Snapshot with { Online = online, LastSeen = online ? now : entry.Snapshot.LastSeen };
+            // "online" is a sign of life ("offline" usually comes from the broker's last will, not the device).
+            var changed = entry.Snapshot.Online != online || (online && entry.Snapshot.Stale);
+            entry.Snapshot = entry.Snapshot with
+            {
+                Online = online,
+                LastSeen = online ? now : entry.Snapshot.LastSeen,
+                Stale = !online && entry.Snapshot.Stale,
+            };
+            if (!changed) return;
         }
         bus.Publish(new AvailabilityChangedEvent(deviceId, online) { Timestamp = now });
+    }
+
+    /// <summary>Sets the advisory stale flag (silent for too long). Does not change Online.</summary>
+    public void SetStale(string deviceId, bool stale)
+    {
+        if (!_devices.TryGetValue(deviceId, out var entry)) return;
+        bool online;
+        lock (entry)
+        {
+            if (entry.Snapshot.Stale == stale) return;
+            entry.Snapshot = entry.Snapshot with { Stale = stale };
+            online = entry.Snapshot.Online;
+        }
+        bus.Publish(new AvailabilityChangedEvent(deviceId, online) { Stale = stale, Timestamp = _time.GetUtcNow() });
     }
 
     internal static bool ValueEquals(object? a, object? b)

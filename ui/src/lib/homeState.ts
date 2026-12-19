@@ -1,11 +1,14 @@
-import type { DeviceSnapshot, HomeConfig, HomeEvent, StateValue } from './types'
+import type { AutomationRule, Capability, DeviceSnapshot, HomeConfig, HomeEvent, StateValue } from './types'
 
 export interface ActivityEntry {
   id: number
   at: string
   text: string
-  kind: 'command' | 'automation' | 'online' | 'offline' | 'discovered' | 'error'
+  kind: 'command' | 'automation' | 'online' | 'offline' | 'discovered' | 'error' | 'sensor' | 'state'
   deviceId?: string
+  capabilityId?: string
+  /** A burst of devices dropping off and/or coming back, folded into one row. */
+  availability?: { offline: string[]; online: string[]; lastAt: string }
   /** For automation runs: resolved to the automation's current name when shown. */
   automationId?: string
 }
@@ -25,6 +28,8 @@ export interface HomeState {
   fresh: string[]
   /** Automation id -> name, so the activity feed can say which automation ran. */
   automationNames: Record<string, string>
+  /** The hub's automations; undefined until first loaded. */
+  automations?: AutomationRule[]
 }
 
 export const emptyConfig: HomeConfig = {
@@ -42,6 +47,19 @@ export type HomeAction =
   | { type: 'expire_pending'; now: number; maxAgeMs: number }
   | { type: 'clear_pending'; deviceId: string; capabilityId: string }
   | { type: 'automation_names'; names: Record<string, string> }
+  | { type: 'automations'; rules: AutomationRule[] }
+
+/** Icon for each kind of activity row. */
+export const ACTIVITY_ICON: Record<ActivityEntry['kind'], string> = {
+  command: 'power',
+  automation: 'flow',
+  online: 'wifi',
+  offline: 'alert',
+  discovered: 'sparkle',
+  error: 'alert',
+  sensor: 'motion',
+  state: 'power',
+}
 
 const MAX_ACTIVITY = 100
 let activitySeq = 0
@@ -93,27 +111,33 @@ export function homeReducer(state: HomeState, event: HomeAction): HomeState {
           pending = rest
         }
       }
+      let activity = state.activity
+      for (const [capId, value] of Object.entries(event.changes)) {
+        if (d.state[capId] === value || !(capId in d.state)) continue
+        const cap = d.descriptor.capabilities.find((c) => c.id === capId)
+        const entry = cap && stateChangeEntry(state, d, cap, value, event.timestamp, activity)
+        if (entry) activity = push(activity, entry)
+      }
       return {
         ...state,
         pending,
+        activity,
         devices: {
           ...state.devices,
-          [event.deviceId]: { ...d, online: true, lastSeen: event.timestamp, state: { ...d.state, ...event.changes } },
+          [event.deviceId]: { ...d, online: true, stale: false, lastSeen: event.timestamp, state: { ...d.state, ...event.changes } },
         },
       }
     }
     case 'availability_changed': {
       const d = state.devices[event.deviceId]
-      if (!d || d.online === event.online) return state
+      if (!d) return state
+      const stale = event.stale ?? (event.online ? d.stale : false)
+      // A stale flip alone changes the hint, not the activity log.
+      if (d.online === event.online) return stale === d.stale ? state : { ...state, devices: { ...state.devices, [event.deviceId]: { ...d, stale } } }
       return {
         ...state,
-        devices: { ...state.devices, [event.deviceId]: { ...d, online: event.online } },
-        activity: push(state.activity, {
-          at: event.timestamp,
-          text: `${displayName(state, event.deviceId)} went ${event.online ? 'online' : 'offline'}`,
-          kind: event.online ? 'online' : 'offline',
-          deviceId: event.deviceId,
-        }),
+        devices: { ...state.devices, [event.deviceId]: { ...d, online: event.online, stale } },
+        activity: availabilityActivity(state, event.deviceId, event.online, event.timestamp),
       }
     }
     case 'command_issued': {
@@ -128,6 +152,7 @@ export function homeReducer(state: HomeState, event: HomeAction): HomeState {
         pending,
         activity: push(state.activity, {
           at: event.timestamp,
+          capabilityId: event.command.capabilityId,
           text: event.result.success
             ? `${name}: ${describeCommand(state, event.command.deviceId, event.command.capabilityId, event.command.value)}${event.source.startsWith('automation:') ? ' by automation' : ''}`
             : `${name}: ${event.result.error ?? 'command failed'}`,
@@ -139,6 +164,7 @@ export function homeReducer(state: HomeState, event: HomeAction): HomeState {
     case 'automation_triggered':
       return {
         ...state,
+        automations: state.automations?.map((r) => (r.id === event.automationId ? { ...r, lastRunAt: event.timestamp } : r)),
         activity: push(state.activity, {
           at: event.timestamp,
           text: automationRanText(state.automationNames[event.automationId] ?? event.automationId),
@@ -148,6 +174,12 @@ export function homeReducer(state: HomeState, event: HomeAction): HomeState {
       }
     case 'automation_names':
       return { ...state, automationNames: event.names }
+    case 'automations':
+      return {
+        ...state,
+        automations: event.rules,
+        automationNames: Object.fromEntries(event.rules.map((r) => [r.id, r.name || r.id])),
+      }
     case 'optimistic':
       return { ...state, pending: { ...state.pending, [pendingKey(event.deviceId, event.capabilityId)]: { value: event.value, since: event.now } } }
     case 'clear_pending': {
@@ -168,6 +200,103 @@ export function homeReducer(state: HomeState, event: HomeAction): HomeState {
 
 function push(list: ActivityEntry[], entry: Omit<ActivityEntry, 'id'>): ActivityEntry[] {
   return [{ ...entry, id: ++activitySeq }, ...list].slice(0, MAX_ACTIVITY)
+}
+
+/** Offline/online events this close together (ms) are one burst (a broker restart, a Wi-Fi blip). */
+export const BURST_MS = 5000
+/** A switch change this soon after a command for it is that command's echo, already logged. */
+const ECHO_MS = 5000
+
+const ms = (iso: string) => new Date(iso).getTime()
+
+/** Logs a device going offline/online, folding bursts across many devices into one row. */
+function availabilityActivity(state: HomeState, deviceId: string, online: boolean, at: string): ActivityEntry[] {
+  const list = state.activity
+  const idx = list
+    .slice(0, 8)
+    .findIndex((e) => (e.kind === 'online' || e.kind === 'offline') && Math.abs(ms(at) - ms(e.availability?.lastAt ?? e.at)) <= BURST_MS)
+  const prev = idx >= 0 ? list[idx] : undefined
+  const base =
+    prev?.availability ??
+    (prev?.deviceId
+      ? { offline: prev.kind === 'offline' ? [prev.deviceId] : [], online: prev.kind === 'online' ? [prev.deviceId] : [], lastAt: prev.at }
+      : undefined)
+  const single = (id: string, on: boolean) => `${displayName(state, id)} went ${on ? 'online' : 'offline'}`
+  if (!prev || !base) return push(list, { at, text: single(deviceId, online), kind: online ? 'online' : 'offline', deviceId })
+  const add = (ids: string[]) => (ids.includes(deviceId) ? ids : [...ids, deviceId])
+  const availability = { offline: online ? base.offline : add(base.offline), online: online ? add(base.online) : base.online, lastAt: at }
+  const devices = new Set([...availability.offline, ...availability.online])
+  const isUp = (id: string) => (id === deviceId ? online : state.devices[id]?.online !== false)
+  const merged: ActivityEntry = {
+    ...prev,
+    availability,
+    kind: [...devices].some((id) => !isUp(id)) ? 'offline' : 'online',
+    deviceId: devices.size === 1 ? deviceId : undefined,
+    text: devices.size === 1 ? single(deviceId, online) : burstText(availability),
+  }
+  return [merged, ...list.filter((_, i) => i !== idx)]
+}
+
+/** "26 devices went offline and came back", "3 devices went offline", "2 devices came online". */
+export function burstText(a: { offline: string[]; online: string[] }): string {
+  const off = a.offline.length
+  const back = a.offline.filter((id) => a.online.includes(id)).length
+  const onlyOn = a.online.filter((id) => !a.offline.includes(id)).length
+  const n = (k: number) => `${k} ${k === 1 ? 'device' : 'devices'}`
+  const parts: string[] = []
+  if (off > 0) parts.push(back === off ? `${n(off)} went offline and came back` : back > 0 ? `${n(off)} went offline, ${back} came back` : `${n(off)} went offline`)
+  if (onlyOn > 0) parts.push(`${n(onlyOn)} came online`)
+  return parts.join('; ')
+}
+
+const OPEN_CLASSES = new Set(['door', 'window', 'garage_door', 'opening'])
+const PRESENCE_CLASSES = new Set(['motion', 'occupancy', 'presence', 'moving'])
+
+/** Readable name of one part of a device ("Front door"), or undefined when it just repeats the device name. */
+function partName(state: Pick<HomeState, 'config' | 'devices'>, d: DeviceSnapshot, cap: Capability): string | undefined {
+  const id = d.descriptor.id
+  const raw = state.config.devices[id]?.componentNames?.[cap.component] ?? d.descriptor.metadata?.[`name.${cap.component}`] ?? cap.component
+  const label = isRawId(raw) ? prettyName(raw) : raw
+  const n = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()
+  // A single switch called "relay" or "light" is just the device itself.
+  const generic = ['relay', 'light', 'switch', 'power', 'output', 'binary sensor'].includes(n(label))
+  const sameKind = d.descriptor.capabilities.filter((c) => c.kind === cap.kind).length
+  if (generic && sameKind === 1) return undefined
+  return n(label) && !n(displayName(state, id)).includes(n(label)) ? label : undefined
+}
+
+/** Activity rows for sensor changes (door opened, motion detected) and switches changed outside the app. */
+function stateChangeEntry(
+  state: HomeState,
+  d: DeviceSnapshot,
+  cap: Capability,
+  value: StateValue,
+  at: string,
+  activity: ActivityEntry[],
+): Omit<ActivityEntry, 'id'> | undefined {
+  const id = d.descriptor.id
+  const name = displayName(state, id)
+  if (cap.kind === 'binary_state' && typeof value === 'boolean') {
+    const dc = cap.deviceClass ?? ''
+    if (dc === 'connectivity' || dc === 'problem' || dc === 'update') return undefined
+    const part = partName(state, d, cap)
+    let what: string
+    if (OPEN_CLASSES.has(dc)) what = `${part ?? prettify(dc)} ${value ? 'opened' : 'closed'}`
+    else if (PRESENCE_CLASSES.has(dc)) {
+      const subject = part ? (/motion|presence|occupancy/i.test(part) ? part : `${part} motion`) : dc === 'motion' ? 'Motion' : prettify(dc)
+      what = `${subject} ${value ? 'detected' : 'cleared'}`
+    } else what = `${part ?? (dc ? prettify(dc) : 'Sensor')} ${value ? 'on' : 'off'}`
+    return { at, text: `${name}: ${what}`, kind: 'sensor', deviceId: id, capabilityId: cap.id }
+  }
+  if (cap.kind === 'on_off' && typeof value === 'boolean') {
+    const echo = activity
+      .slice(0, 20)
+      .some((e) => e.kind === 'command' && e.deviceId === id && e.capabilityId === cap.id && Math.abs(ms(at) - ms(e.at)) <= ECHO_MS)
+    if (echo) return undefined
+    const part = partName(state, d, cap)
+    return { at, text: `${name}: ${part ? `${part} ` : ''}turned ${value ? 'on' : 'off'}`, kind: 'state', deviceId: id, capabilityId: cap.id }
+  }
+  return undefined
 }
 
 export function displayName(state: Pick<HomeState, 'devices' | 'config'>, deviceId: string): string {

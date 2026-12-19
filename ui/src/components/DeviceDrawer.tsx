@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useMemo, useState } from 'react'
 import { api, ApiError } from '../lib/api'
-import { componentLabel, deviceIcon, formatUptime, formatValue, friendlyLabel, isDiagnostic, primaryToggle, protocolLabel, readingCapabilities, uptimeSeconds, wifiSignal } from '../lib/devices'
-import { timeAgo } from '../lib/format'
+import { capabilityNames, classLabel, componentLabel, deviceIcon, formatUptime, formatValue, isDiagnostic, primaryToggle, protocolLabel, readingCapabilities, staleHint, uptimeSeconds, wifiSignal } from '../lib/devices'
+import { formatDateTime, formatWhen, timeAgo } from '../lib/format'
 import type { HomeState } from '../lib/homeState'
 import { displayName, effectiveValue, groupByComponent, isPending } from '../lib/homeState'
 import { Icon } from '../lib/icons'
@@ -31,6 +31,8 @@ export function DeviceDrawer({ home, device, onClose, onCommand, onForgotten }: 
   const [editing, setEditing] = useState(false)
   const [draftName, setDraftName] = useState(name)
   const [error, setError] = useState<string>()
+  const [usages, setUsages] = useState<{ id: string; name: string }[] | 'loading'>()
+  const stale = staleHint(device)
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose()
@@ -54,6 +56,23 @@ export function DeviceDrawer({ home, device, onClose, onCommand, onForgotten }: 
     setEditing(false)
     if (draftName.trim() && draftName.trim() !== name) await attempt(api.updateDevice(id, { name: draftName.trim() }))
   }
+
+  const checkUsages = () => {
+    setUsages('loading')
+    api
+      .deviceUsages(id)
+      .then(setUsages)
+      .catch(() => setUsages(undefined))
+  }
+  const usageWarning =
+    usages === 'loading' ? (
+      'Checking automations…'
+    ) : usages && usages.length > 0 ? (
+      <>
+        Used by {usages.length === 1 ? '1 automation' : `${usages.length} automations`}: {usages.map((u) => u.name || u.id).join(', ')}. They’ll show
+        “Missing device” until you edit them.
+      </>
+    ) : undefined
 
   const forget = async () => {
     try {
@@ -96,7 +115,7 @@ export function DeviceDrawer({ home, device, onClose, onCommand, onForgotten }: 
               </h2>
             )}
             <p className="muted">
-              <span className={`dot ${device.online ? 'up' : 'down'}`} /> {device.online ? 'Online' : 'Offline'} · {proto}
+              <span className={`dot ${!device.online ? 'down' : stale ? 'stale' : 'up'}`} /> {!device.online ? 'Offline' : stale ?? 'Online'} · {proto}
               {d.model ? ` · ${d.model}` : ''}
             </p>
           </div>
@@ -158,7 +177,7 @@ export function DeviceDrawer({ home, device, onClose, onCommand, onForgotten }: 
                   {power && (
                     <Switch
                       checked={val(power) === true}
-                      label={`${componentLabel(home, id, component)} power`}
+                      label={switchLabel(name, componentLabel(home, id, component, d.metadata[`name.${component}`]))}
                       disabled={!device.online || !power.writable}
                       pending={isPending(home, id, power.id)}
                       onChange={(v) => send(power, v)}
@@ -170,7 +189,7 @@ export function DeviceDrawer({ home, device, onClose, onCommand, onForgotten }: 
                 ))}
                 {readOnly.map((c) => (
                     <div key={c.id} className="reading-row">
-                      <span>{c.deviceClass ? friendlyLabel(c.deviceClass) : 'Value'}</span>
+                      <span>{c.deviceClass ? classLabel(c.deviceClass) : 'Value'}</span>
                       <span className="reading">{formatValue(c, val(c))}</span>
                     </div>
                   ))}
@@ -186,7 +205,8 @@ export function DeviceDrawer({ home, device, onClose, onCommand, onForgotten }: 
           <dl className="info">
             <dt>Status</dt>
             <dd>
-              <span className={`pill ${device.online ? 'ok' : 'bad'}`}>{device.online ? 'Online' : 'Offline'}</span>
+              <span className={`pill ${!device.online ? 'bad' : stale ? 'warn' : 'ok'}`}>{!device.online ? 'Offline' : stale ? 'Quiet' : 'Online'}</span>
+              {stale && <span className="muted"> {stale}</span>}
             </dd>
             <dt>Wi-Fi signal</dt>
             <dd>
@@ -219,7 +239,7 @@ export function DeviceDrawer({ home, device, onClose, onCommand, onForgotten }: 
             )}
             <dt>Last seen</dt>
             <dd>
-              {timeAgo(device.lastSeen)} <span className="muted">({new Date(device.lastSeen).toLocaleTimeString()})</span>
+              {timeAgo(device.lastSeen)} <span className="muted">({formatWhen(device.lastSeen)})</span>
             </dd>
             <dt>Device id</dt>
             <dd className="mono">{id}</dd>
@@ -233,7 +253,15 @@ export function DeviceDrawer({ home, device, onClose, onCommand, onForgotten }: 
               : 'Replaced or retired this device? Forget it to remove it from lists and pickers.'}
           </p>
           <div>
-            <ConfirmButton label={`Forget ${name}`} question={`Forget ${name}?`} confirmLabel="Forget device" className="btn danger-outline" onConfirm={forget}>
+            <ConfirmButton
+              label={`Forget ${name}`}
+              question={`Forget ${name}?`}
+              detail={usageWarning}
+              onAsk={checkUsages}
+              confirmLabel="Forget device"
+              className="btn danger-outline"
+              onConfirm={forget}
+            >
               <Icon name="trash" size={16} /> Forget device
             </ConfirmButton>
           </div>
@@ -301,10 +329,11 @@ function HistorySection({ home, device }: { home: HomeState; device: DeviceSnaps
   const cap = chartable.find((c) => c.id === capId) ?? preferred
   const isBool = cap?.kind === 'on_off' || cap?.kind === 'binary_state'
   const { points, status } = useHistory(id, cap?.id ?? '', Number(range), cap ? effectiveValue(home, id, cap.id) : undefined, isBool)
+  const names = useMemo(() => capabilityNames(home, device, chartable), [home.config, device, chartable])
 
   if (!cap) return null
   const fmt = (v: number) => (isBool ? formatValue(cap, v >= 0.5) : formatValue(cap, v))
-  const label = cap.kind === 'measurement' ? capitalise(cap.deviceClass ?? cap.component.replace(/_/g, ' ')) : capitalise(cap.component.replace(/_/g, ' '))
+  const label = names.get(cap.id) ?? cap.component
 
   return (
     <section className="drawer-section">
@@ -316,7 +345,7 @@ function HistorySection({ home, device }: { home: HomeState; device: DeviceSnaps
         <div className="chips" role="tablist" aria-label="Value to chart">
           {chartable.map((c) => (
             <button key={c.id} type="button" role="tab" aria-selected={c.id === cap.id} className="chip" onClick={() => setCapId(c.id)}>
-              {c.kind === 'measurement' ? capitalise(c.deviceClass ?? c.component) : capitalise(c.component.replace(/_/g, ' '))}
+              {names.get(c.id)}
             </button>
           ))}
         </div>
@@ -325,7 +354,16 @@ function HistorySection({ home, device }: { home: HomeState; device: DeviceSnaps
         <p className="chart-empty">History needs the analytics service. It starts with the Docker stack.</p>
       ) : (
         <div className={status === 'loading' ? 'refetching' : ''}>
-          <LineChart points={points} label={label} formatValue={fmt} step={isBool} yDomain={isBool ? [0, 1] : undefined} height={190} />
+          <LineChart
+            points={points}
+            label={label}
+            formatValue={fmt}
+            step={isBool}
+            yDomain={isBool ? [0, 1] : undefined}
+            yTicks={isBool ? [0, 1] : undefined}
+            formatYTick={isBool ? (v) => formatValue(cap, v >= 0.5) : undefined}
+            height={190}
+          />
         </div>
       )}
       {points.length > 0 && (
@@ -339,7 +377,7 @@ function HistorySection({ home, device }: { home: HomeState; device: DeviceSnaps
           rows={points
             .slice(-50)
             .reverse()
-            .map((p) => ({ label: new Date(p.t).toLocaleString(), value: fmt(p.v) }))}
+            .map((p) => ({ label: formatDateTime(p.t), value: fmt(p.v) }))}
         />
       )}
     </section>
@@ -365,7 +403,8 @@ export function primaryChartCapability(device: DeviceSnapshot, chartable: Capabi
   )
 }
 
-function capitalise(s: string) {
-  const t = s.replace(/_/g, ' ')
-  return t.charAt(0).toUpperCase() + t.slice(1)
+/** "Kitchen Strip power", or "Kitchen Strip Fan power" when the part has its own name. */
+export function switchLabel(deviceName: string, part: string): string {
+  const n = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()
+  return !n(part) || n(deviceName).includes(n(part)) || n(part) === 'relay' || n(part) === 'light' || n(part) === 'switch' ? `${deviceName} power` : `${deviceName} ${part} power`
 }

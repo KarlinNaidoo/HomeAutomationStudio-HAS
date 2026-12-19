@@ -129,7 +129,6 @@ public class TasmotaParsingTests
     [Theory]
     [InlineData("\"t\":\"sonoff_garden\"", "\"t\":\"#\"")]
     [InlineData("\"t\":\"sonoff_garden\"", "\"t\":\"a/+\"")]
-    [InlineData("%prefix%/%topic%/", "%prefix%//%topic%/")]
     [InlineData("\"t\":\"sonoff_garden\"", "\"t\":\"\"")]
     public void Wildcard_or_empty_topic_levels_are_rejected(string find, string replace)
         => Assert.Null(TasmotaAdapter.ParseConfig(Dual.Replace(find, replace)));

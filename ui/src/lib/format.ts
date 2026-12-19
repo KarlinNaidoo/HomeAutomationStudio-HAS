@@ -61,7 +61,7 @@ export function timeAgo(iso: string, now = Date.now()): string {
 }
 
 export function greeting(date = new Date()): string {
-  const h = date.getHours()
+  const h = zonedParts(date).hour
   if (h < 5) return 'Good night'
   if (h < 12) return 'Good morning'
   if (h < 18) return 'Good afternoon'
@@ -85,11 +85,150 @@ export function uniqueId(base: string, taken: Iterable<string>): string {
 }
 
 /**
- * Monthly estimate from daily totals: average over the days that actually have data
+ * Monthly estimate from daily totals: average over the days present in the series (zero-use days included)
  * (not the length of the selected range), so 7- and 30-day views agree.
  */
 export function monthlyEstimateKwh(days: [string, number][], daysPerMonth = 30): number {
-  const withData = days.filter(([, kwh]) => kwh > 0)
+  // A day in the series with zero use is still a day of data (the geyser was off), so count it.
+  const withData = days.filter(([, kwh]) => Number.isFinite(kwh))
   if (withData.length === 0) return 0
   return (withData.reduce((s, [, kwh]) => s + kwh, 0) / withData.length) * daysPerMonth
+}
+
+// ---------------------------------------------------------------------------
+// Dates and times: en-ZA, 24 h, in the hub's configured time zone (home settings).
+// ---------------------------------------------------------------------------
+
+let hubTimeZone: string | undefined
+
+/** Uses the hub's time zone for every date and time shown. Unknown zones fall back to the browser's. */
+export function setTimeZone(tz: string | undefined): void {
+  const next = tz && isValidTimeZone(tz) ? tz : undefined
+  if (next !== hubTimeZone) {
+    hubTimeZone = next
+    dateFormatters.clear()
+  }
+}
+
+export function getTimeZone(): string | undefined {
+  return hubTimeZone
+}
+
+export function isValidTimeZone(tz: string): boolean {
+  try {
+    new Intl.DateTimeFormat(LOCALE, { timeZone: tz })
+    return true
+  } catch {
+    return false
+  }
+}
+
+const dateFormatters = new Map<string, Intl.DateTimeFormat>()
+function dtf(key: string, opts: Intl.DateTimeFormatOptions, utc = false): Intl.DateTimeFormat {
+  const k = `${key}|${utc}`
+  let f = dateFormatters.get(k)
+  if (!f) {
+    f = new Intl.DateTimeFormat(LOCALE, { ...opts, timeZone: utc ? 'UTC' : hubTimeZone })
+    dateFormatters.set(k, f)
+  }
+  return f
+}
+
+type DateInput = string | number | Date
+const toDate = (v: DateInput) => (v instanceof Date ? v : new Date(v))
+/** "2026-12-19" is a calendar date, not an instant: format it as-is, whatever the zone. */
+const isDateOnly = (v: DateInput) => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v)
+
+function parts(f: Intl.DateTimeFormat, d: Date): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const p of f.formatToParts(d)) if (p.type !== 'literal') out[p.type] = p.value
+  return out
+}
+
+/** Hour, minute and weekday (0 = Sunday) of an instant in the hub's time zone. */
+export function zonedParts(v: DateInput): { year: number; month: number; day: number; hour: number; minute: number; second: number; weekday: number } {
+  const p = parts(
+    dtf('parts', { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric', weekday: 'short', hourCycle: 'h23' }),
+    toDate(v),
+  )
+  return {
+    year: Number(p.year),
+    month: Number(p.month),
+    day: Number(p.day),
+    hour: Number(p.hour) % 24,
+    minute: Number(p.minute),
+    second: Number(p.second),
+    weekday: ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].indexOf(p.weekday),
+  }
+}
+
+/** Offset of the hub's zone from UTC at that instant, in ms (SAST: +7 200 000). */
+export function zoneOffsetMs(t: number): number {
+  const p = zonedParts(t)
+  const asUtc = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second)
+  return asUtc - Math.floor(t / 1000) * 1000
+}
+
+/** "08:12" (or "08:12:05"). */
+export function formatTime(v: DateInput, seconds = false): string {
+  const d = toDate(v)
+  if (Number.isNaN(d.getTime())) return '–'
+  const p = parts(dtf(`time${seconds}`, { hour: '2-digit', minute: '2-digit', ...(seconds ? { second: '2-digit' } : {}), hourCycle: 'h23' }), d)
+  return seconds ? `${p.hour}:${p.minute}:${p.second}` : `${p.hour}:${p.minute}`
+}
+
+/** "Sat 19 Dec". */
+export function formatDay(v: DateInput): string {
+  const d = toDate(v)
+  if (Number.isNaN(d.getTime())) return '–'
+  const p = parts(dtf('day', { weekday: 'short', day: 'numeric', month: 'short' }, isDateOnly(v)), d)
+  return `${p.weekday} ${p.day} ${p.month}`
+}
+
+/** "Sat 19" (chart ticks). */
+export function formatWeekdayDay(v: DateInput): string {
+  const d = toDate(v)
+  const p = parts(dtf('wdd', { weekday: 'short', day: 'numeric' }, isDateOnly(v)), d)
+  return `${p.weekday} ${p.day}`
+}
+
+/** "Sat" for a calendar date or instant. */
+export function formatWeekday(v: DateInput): string {
+  return parts(dtf('wd', { weekday: 'short' }, isDateOnly(v)), toDate(v)).weekday
+}
+
+/** "19" for a calendar date or instant. */
+export function formatDayOfMonth(v: DateInput): string {
+  return parts(dtf('dom', { day: 'numeric' }, isDateOnly(v)), toDate(v)).day
+}
+
+/** "Saturday 19 December". */
+export function formatLongDate(v: DateInput = new Date()): string {
+  const p = parts(dtf('long', { weekday: 'long', day: 'numeric', month: 'long' }, isDateOnly(v)), toDate(v))
+  return `${p.weekday} ${p.day} ${p.month}`
+}
+
+/** "Sat 19 Dec 08:12". */
+export function formatDateTime(v: DateInput, seconds = false): string {
+  return `${formatDay(v)} ${formatTime(v, seconds)}`
+}
+
+/** "08:12" today, else "Sat 19 Dec 08:12". */
+export function formatWhen(v: DateInput, now: DateInput = new Date()): string {
+  const a = zonedParts(v)
+  const b = zonedParts(now)
+  return a.year === b.year && a.month === b.month && a.day === b.day ? formatTime(v) : formatDateTime(v)
+}
+
+/** Temperatures always carry one decimal: 21 -> "21,0". */
+export function formatTemperature(v: number): string {
+  return formatDecimal(v, 1, 1)
+}
+
+/** Accepts "3,5" or "3.5" (and "1 234,5"): the en-ZA decimal comma or a point. NaN when it isn't a number. */
+export function parseDecimal(text: string): number {
+  const t = text.trim().replace(/[\s\u00a0\u202f]/g, '')
+  if (!t) return NaN
+  const normalised = t.includes(',') && !t.includes('.') ? t.replace(',', '.') : t.replace(/,/g, '')
+  return /^-?\d*\.?\d+$|^-?\d+\.$/.test(normalised) ? Number(normalised) : NaN
 }

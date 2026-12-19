@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { api } from '../lib/api'
-import { formatKwh, formatMoney, formatPower, monthlyEstimateKwh } from '../lib/format'
+import { formatDay, formatDayOfMonth, formatKwh, formatMoney, formatPower, formatWeekday, monthlyEstimateKwh } from '../lib/format'
 import { labelWithTag } from '../lib/devices'
 import type { HomeState } from '../lib/homeState'
 import { Icon } from '../lib/icons'
@@ -42,7 +42,8 @@ export function EnergyPage({ home, onOpen }: { home: HomeState; onOpen: (id: str
 
   const periodKwh = totals.reduce((s, [, v]) => s + v, 0)
   const monthlyKwh = monthlyEstimateKwh(totals)
-  const daysWithData = totals.filter(([, v]) => v > 0).length
+  // Every day in the series counts, including days with zero use.
+  const daysWithData = totals.length
   const currency = summary?.currency ?? home.config.settings.currency
   const tariff = summary?.tariffPerKwh ?? home.config.settings.tariffPerKwh
   const livePower = Object.values(home.devices).reduce((s, d) => s + (typeof d.state['energy_power:measurement'] === 'number' ? (d.state['energy_power:measurement'] as number) : 0), 0)
@@ -92,11 +93,11 @@ export function EnergyPage({ home, onOpen }: { home: HomeState; onOpen: (id: str
             bars={totals.map(([date, kwh]) => ({
               key: date,
               value: kwh,
-              label: Number(days) <= 7 ? new Date(date).toLocaleDateString(undefined, { weekday: 'short' }) : new Date(date).getDate().toString(),
+              label: Number(days) <= 7 ? formatWeekday(date) : formatDayOfMonth(date),
             }))}
           />
         )}
-        {showTable && <DataTable valueLabel="kWh" rows={totals.map(([d, v]) => ({ label: d, value: `${formatKwh(v)} (${formatMoney(v * tariff, currency)})` }))} />}
+        {showTable && <DataTable valueLabel="kWh" rows={totals.map(([d, v]) => ({ label: formatDay(d), value: `${formatKwh(v)} (${formatMoney(v * tariff, currency)})` }))} />}
       </section>
 
       <div className="grid-2">

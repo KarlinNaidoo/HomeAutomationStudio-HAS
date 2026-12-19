@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { deviceIcon, deviceSummary, disambiguation, protocolLabel } from '../lib/devices'
+import { deviceIcon, deviceSummary, disambiguation, protocolLabel, staleHint } from '../lib/devices'
 import { plural, timeAgo } from '../lib/format'
 import type { HomeState } from '../lib/homeState'
 import { displayName } from '../lib/homeState'
@@ -61,6 +61,7 @@ export function DevicesPage({ home, onOpen }: { home: HomeState; onOpen: (id: st
           const id = d.descriptor.id
           const meta = home.config.devices[id]
           const tag = disambiguation(home, id)
+          const stale = staleHint(d)
           return (
             <button type="button" className="row" role="row" key={id} onClick={() => onOpen(id)}>
               <span role="cell" className="cell-name">
@@ -77,7 +78,8 @@ export function DevicesPage({ home, onOpen }: { home: HomeState; onOpen: (id: st
               </span>
               <span role="cell">{meta?.roomId ? rooms[meta.roomId] : meta?.adopted ? '–' : <em className="new-pill">New</em>}</span>
               <span role="cell">
-                <i className={`dot ${d.online ? 'up' : 'down'}`} /> {deviceSummary(home, d)}
+                <i className={`dot ${!d.online ? 'down' : stale ? 'stale' : 'up'}`} /> {deviceSummary(home, d)}
+                {stale && <small className="stale-hint">{stale}</small>}
               </span>
               <span role="cell">{protocolLabel(d.descriptor)}</span>
               <span role="cell" className="muted">

@@ -1,9 +1,10 @@
 import type { HomeState } from '../lib/homeState'
-import { activityText } from '../lib/homeState'
+import { ACTIVITY_ICON, activityText } from '../lib/homeState'
 import { Icon } from '../lib/icons'
 import { PageHeader } from '../components/Shell'
+import { formatTime } from '../lib/format'
 
-const kindIcon = { command: 'power', automation: 'flow', online: 'wifi', offline: 'alert', discovered: 'sparkle', error: 'alert' } as const
+const kindIcon = ACTIVITY_ICON
 
 export function ActivityPage({ home, onOpen }: { home: HomeState; onOpen: (id: string) => void }) {
   return (
@@ -23,7 +24,7 @@ export function ActivityPage({ home, onOpen }: { home: HomeState; onOpen: (id: s
             ) : (
               <span>{activityText(home, a)}</span>
             )}
-            <time className="muted">{new Date(a.at).toLocaleTimeString()}</time>
+            <time className="muted">{formatTime(a.at, true)}</time>
           </li>
         ))}
       </ul>

@@ -1,3 +1,4 @@
+import asyncio
 import json
 from datetime import datetime, timedelta, timezone
 
@@ -67,7 +68,8 @@ async def test_energy_daily_buckets_by_local_day(client):
         feed(client, {"type": "state_changed", "deviceId": "tasmota:geyser", "changes": {"energy_total:measurement": total}, "timestamp": t.isoformat()})
     r = (await client.get("/energy/tasmota:geyser/daily", params={"days": 3})).json()["days"]
     assert [d["date"] for d in r] == [(now.date() - timedelta(days=i)).isoformat() for i in (2, 1, 0)]
-    assert [d["kwh"] for d in r] == [0.0, 2.0, 0.5]
+    # The step from yesterday's last reading (12.0) to today's first (12.5) belongs to today.
+    assert [d["kwh"] for d in r] == [0.0, 2.0, 1.0]
     assert (await client.get("/energy/x/daily", params={"tz": "Mars/Base"})).status_code == 400
 
 
@@ -84,3 +86,34 @@ async def test_energy_survives_counter_reset(client):
 
 async def test_energy_hours_is_bounded(client):
     assert (await client.get("/energy/x", params={"hours": 24 * 367})).status_code == 422
+
+
+async def test_energy_counts_step_across_window_start_and_caps_glitches(client):
+    now = datetime.now(timezone.utc)
+    # 30 h ago: 50; 20 h ago: 51 (inside a 24 h window, the step from 50 counts); a glitch to 9999 an hour later
+    # (implausible: >25 kW) and back to 52 (looks like a reset to 52 within 1 h: also implausible, so ignored).
+    for hours_ago, total in [(30, 50.0), (20, 51.0), (19, 9999.0), (18, 52.0), (17, 52.5)]:
+        feed(client, {"type": "state_changed", "deviceId": "tasmota:meter", "changes": {"energy_total:measurement": total},
+                      "timestamp": (now - timedelta(hours=hours_ago)).isoformat()})
+    assert (await client.get("/energy/tasmota:meter")).json()["kwh"] == 1.5
+
+
+async def test_request_flush_times_out_when_database_hangs():
+    class HangingStore(MemoryStore):
+        hang = True
+
+        async def write(self, rows):
+            if self.hang:
+                await asyncio.sleep(3600)
+            await super().write(rows)
+
+    store = HangingStore()
+    app = create_app(store=store, nats_url="", api_flush_timeout=0.05)
+    async with app.router.lifespan_context(app):
+        writer = app.state.svc["writer"]
+        writer.add(rows_from_event(json.dumps({"type": "state_changed", "deviceId": "d", "changes": {"t:measurement": 1.0}})))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
+            r = await asyncio.wait_for(c.get("/history/d/t:measurement"), timeout=2)
+        assert r.status_code == 200
+        assert writer.pending == 1  # the row taken out for the cancelled write went back into the buffer
+        store.hang = False  # let shutdown's final flush through

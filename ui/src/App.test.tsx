@@ -13,6 +13,7 @@ const updateDevice = vi.fn((..._args: unknown[]) => Promise.resolve({}))
 const saveRoom = vi.fn((..._args: unknown[]) => Promise.resolve({}))
 const deleteRoom = vi.fn((..._args: unknown[]) => Promise.resolve())
 const deleteDevice = vi.fn((..._args: unknown[]): Promise<void> => Promise.resolve())
+const deviceUsages = vi.fn((..._args: unknown[]): Promise<{ id: string; name: string }[]> => Promise.resolve([]))
 const saveAutomation = vi.fn((..._args: unknown[]): Promise<unknown> => Promise.resolve({}))
 vi.mock('./lib/api', () => ({
   ApiError: class extends Error {
@@ -32,6 +33,7 @@ vi.mock('./lib/api', () => ({
     energy: () => Promise.reject(new Error('offline')),
     history: () => Promise.resolve({ points: [] }),
     automations: () => Promise.resolve([]),
+    deviceUsages: (...args: unknown[]) => deviceUsages(...args),
     home: () => Promise.reject(new Error('n/a')),
     mqttTraffic: () =>
       Promise.resolve({
@@ -258,7 +260,10 @@ describe('device information', () => {
     const drawer = screen.getByRole('dialog', { name: 'Hall sensor details' })
     expect(within(drawer).getByRole('img', { name: 'Wi-Fi Good, -64 dBm' })).toBeInTheDocument()
     expect(within(drawer).getByText('1 h 2 min')).toBeInTheDocument()
-    expect(within(drawer).getByText('Air pressure')).toBeInTheDocument()
+    // The reading tile and the history chip both use the part's own name.
+    expect(within(drawer).getByText('Air pressure', { selector: '.reading-tile span' })).toBeInTheDocument()
+    expect(within(drawer).getByRole('tab', { name: 'Air pressure' })).toBeInTheDocument()
+    expect(within(drawer).getByRole('tab', { name: 'Uptime' })).toBeInTheDocument()
   })
 
   it('lists devices and live MQTT traffic on the Network page', async () => {
@@ -354,9 +359,14 @@ describe('QA fixes', () => {
     })
     render(<HomeView home={h} status="live" onCommand={() => {}} />)
     expect(screen.getByText('1 device')).toBeInTheDocument()
-    fireEvent.change(screen.getByLabelText('New room name'), { target: { value: 'Kitchen' } })
+    // Same name (ignoring case) is refused before it reaches the hub.
+    fireEvent.change(screen.getByLabelText('New room name'), { target: { value: 'kitchen' } })
     fireEvent.click(screen.getByRole('button', { name: /Add/ }))
-    await vi.waitFor(() => expect(saveRoom).toHaveBeenCalledWith({ id: 'kitchen-2', name: 'Kitchen', icon: 'home', order: 5 }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('already a room called')
+    expect(saveRoom).not.toHaveBeenCalled()
+    fireEvent.change(screen.getByLabelText('New room name'), { target: { value: 'Kitchen!' } })
+    fireEvent.click(screen.getByRole('button', { name: /Add/ }))
+    await vi.waitFor(() => expect(saveRoom).toHaveBeenCalledWith({ id: 'kitchen-2', name: 'Kitchen!', icon: 'home', order: 5 }))
 
     saveRoom.mockRejectedValueOnce(new Error('a room needs a name'))
     fireEvent.change(screen.getByLabelText('New room name'), { target: { value: 'Study' } })

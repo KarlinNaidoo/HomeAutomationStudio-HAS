@@ -60,6 +60,24 @@ docker compose --profile sim up -d --build && scripts/smoke-test.sh   # whole st
 The .NET tests run their own in-process MQTT broker, so they need no Docker. CI runs all of the
 above on every push (`.github/workflows/ci.yml`).
 
+## Release notes
+
+**Round 2**
+- Schedule triggers: time of day with weekdays, or sunrise/sunset with an offset (see
+  [getting started](docs/getting-started.md#5-automations)).
+- MQTT devices that go quiet are flagged `stale` (advisory, shown in the UI) instead of being taken
+  offline; they still accept commands. Only an availability topic / LWT marks a device offline.
+- **Tasmota capability ids (breaking, from round 1):** on devices whose relay list has gaps or
+  shutters, outputs are now named after their relay slot (`relay3` = `POWER3`) instead of their
+  position among outputs. Automations and per-output names (`componentNames`) that refer to the
+  old ids on such devices must be re-pointed once (edit the rule in the Automations tab; rename the
+  output again). Devices with one output or consecutive relays are unaffected. There is no automatic
+  migration: the hub only learns a device's relay layout when the device announces itself.
+- Errors are ProblemDetails JSON (`detail`, plus `error` for older clients); unknown `/api/*` routes
+  are a JSON 404.
+- Energy totals include the step from the last reading before a period to the first inside it,
+  treat a counter reset as a restart from zero, and ignore implausible jumps (> 25 kW).
+
 ## API
 
 | Method | Path | |
@@ -68,14 +86,16 @@ above on every push (`.github/workflows/ci.yml`).
 | GET | `/api/devices` | all devices with capabilities, state and availability |
 | GET | `/api/devices/{id}` | one device |
 | POST | `/api/devices/{id}/commands` | `{"capability":"led_strip:color_rgb","value":"#ff6600"}` |
-| GET/PUT/DELETE | `/api/automations[/{id}]` | automation rules (stored in `data/automations.json`) |
+| GET/PUT/DELETE | `/api/automations[/{id}]` | automation rules (stored in `data/automations.json`); GET adds `lastRunAt` and `missingDevices` |
+| GET | `/api/devices/{id}/usages` | automations that refer to the device: `[{"id","name"}]` |
+| DELETE | `/api/devices/{id}` | forget a device; if it is still around it re-appears as new on its next message |
 | GET | `/api/home` | rooms, device names/rooms/favourites, settings (stored in `data/home.json`) |
-| PUT | `/api/home/settings` | `{"homeName","tariffPerKwh","currency","timeZone"}` |
+| PUT | `/api/home/settings` | `{"homeName","tariffPerKwh","currency","timeZone","latitude","longitude","clearLocation"}` (time zone stored as IANA id; `clearLocation:true` unsets the location) |
 | PUT/DELETE | `/api/rooms/{id}` | `{"name":"Kitchen","icon":"chef"}`; deleting unassigns its devices |
 | PATCH | `/api/devices/{id}` | any of `name`, `roomId` (`""` clears), `icon`, `adopted`, `favourite`, `componentNames` |
 | GET | `/api/history/{device}/{capability}?hours=24&bucket=300` | history, proxied from analytics (503 if it isn't running) |
 | GET | `/api/energy/summary?days=7` | live power, kWh per local day per meter, today's cost |
-| WS | `/ws` | snapshot on connect, then every event live |
+| WS | `/ws` | snapshot on connect, then every event live (incl. `automations_changed`) |
 | GET | `:8090/history/{device}/{capability}?hours=24&bucket=300` | history from TimescaleDB |
 | GET | `:8090/energy/{device}?hours=24` | kWh used (from a Tasmota energy counter) |
 | GET | `:8090/energy/{device}/daily?days=7&tz=Africa/Johannesburg` | kWh per local calendar day |

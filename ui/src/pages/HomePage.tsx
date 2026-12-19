@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { api } from '../lib/api'
-import { formatPower, greeting } from '../lib/format'
+import { formatLongDate, formatPower, greeting } from '../lib/format'
 import type { HomeState } from '../lib/homeState'
 import { displayName } from '../lib/homeState'
 import { Icon } from '../lib/icons'
@@ -75,7 +75,7 @@ export function HomePage({ home, status, onOpen, onCommand }: Props) {
         <header className="home-head">
           <div>
             <h1>{greeting()}</h1>
-            <p className="muted">{new Date().toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' })}</p>
+            <p className="muted">{formatLongDate()}</p>
           </div>
           <div className="pills" aria-label="House status">
             <span className={`pill ${status === 'live' ? 'ok' : 'warn'}`}>{status === 'live' ? 'Live' : status === 'connecting' ? 'Connecting' : 'Reconnecting'}</span>

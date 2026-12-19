@@ -95,7 +95,7 @@ public class HaDiscoveryTests
     [InlineData("\"stat_t\":\"led/sw/state\"", true)]
     [InlineData("\"stat_t\":\"#\"", false)]
     [InlineData("\"stat_t\":\"led/+/state\"", false)]
-    [InlineData("\"cmd_t\":\"led//command\"", false)]
+    [InlineData("\"cmd_t\":\"led//command\"", true)]
     [InlineData("\"avty\":[{\"t\":\"led/#\"}]", false)]
     public void Wildcard_topics_in_discovery_are_rejected(string field, bool accepted)
     {
@@ -104,7 +104,7 @@ public class HaDiscoveryTests
     }
 
     [Fact]
-    public async Task Device_without_availability_goes_offline_when_silent_and_back_on_next_message()
+    public async Task Silent_device_is_flagged_stale_but_stays_online()
     {
         var time = new ManualTime(DateTimeOffset.Parse("2026-12-19T10:00:00Z"));
         var mqtt = new FakeMqtt();
@@ -115,19 +115,41 @@ public class HaDiscoveryTests
             """{"name":"T","uniq_id":"n1t","stat_t":"n1/temp","dev":{"ids":"n1"}}""");
         await mqtt.DeliverAsync("homeassistant/sensor/n2/temp/config",
             """{"name":"T","uniq_id":"n2t","stat_t":"n2/temp","avty_t":"n2/status","dev":{"ids":"n2"}}""");
+        // A relay with only a command topic never talks on its own: it must never be flagged.
+        await mqtt.DeliverAsync("homeassistant/switch/n3/relay/config",
+            """{"name":"R","uniq_id":"n3r","cmd_t":"n3/relay/set","dev":{"ids":"n3"}}""");
         await mqtt.DeliverAsync("n1/temp", "21.5");
 
         time.Advance(TimeSpan.FromMinutes(9));
         await adapter.CheckStaleAsync();
-        Assert.Empty(ctx.Availability);
+        Assert.Empty(ctx.StaleChanges);
 
         time.Advance(TimeSpan.FromMinutes(2));
         await adapter.CheckStaleAsync();
         await adapter.CheckStaleAsync();      // reported once, not on every check
-        Assert.Equal([("mqtt:n1", false)], ctx.Availability);   // n2 has an availability topic: left alone
+        Assert.Equal([("mqtt:n1", true)], ctx.StaleChanges);   // n2 has an availability topic, n3 no state topic
+        Assert.Empty(ctx.Availability);                         // stale never takes a device offline
 
         await mqtt.DeliverAsync("n1/temp", "21.7");
-        Assert.Equal(("mqtt:n1", true), ctx.Availability.Last());
+        Assert.Equal(("mqtt:n1", false), ctx.StaleChanges.Last());
         await adapter.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Forgotten_device_reannounces_on_its_next_message()
+    {
+        var mqtt = new FakeMqtt();
+        var ctx = new RecordingContext();
+        var adapter = new MqttDiscoveryAdapter(mqtt, staleAfter: TimeSpan.Zero);
+        await adapter.StartAsync(ctx, CancellationToken.None);
+        await mqtt.DeliverAsync("homeassistant/sensor/n1/temp/config",
+            """{"name":"T","uniq_id":"n1t","stat_t":"n1/temp","dev":{"ids":"n1"}}""");
+        Assert.Single(ctx.Discovered);
+        await adapter.ForgetAsync("mqtt:n1", CancellationToken.None);
+        await mqtt.DeliverAsync("n1/temp", "20");
+        Assert.Equal(2, ctx.Discovered.Count);
+        Assert.Equal("mqtt:n1", ctx.Discovered[^1].Id);
+        await mqtt.DeliverAsync("n1/temp", "21");
+        Assert.Equal(2, ctx.Discovered.Count);   // only once
     }
 }

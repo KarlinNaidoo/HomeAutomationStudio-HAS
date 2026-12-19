@@ -1,12 +1,12 @@
 import { useEffect, useState } from 'react'
 import { api } from '../lib/api'
-import { plural } from '../lib/format'
+import { formatDecimal, isValidTimeZone, parseDecimal, plural } from '../lib/format'
 import type { HomeState } from '../lib/homeState'
-import { Icon, roomIcons } from '../lib/icons'
+import { Icon, roomIconNames, roomIcons } from '../lib/icons'
 import type { HomeSettings } from '../lib/types'
 import { PageHeader } from '../components/Shell'
 import { ConfirmButton } from '../components/ConfirmButton'
-import { newRoomPlacement } from '../lib/rooms'
+import { MAX_ROOM_NAME, newRoomPlacement, roomNameProblem } from '../lib/rooms'
 
 export function SettingsPage({ home }: { home: HomeState }) {
   const [settings, setSettings] = useState<HomeSettings>(home.config.settings)
@@ -15,12 +15,40 @@ export function SettingsPage({ home }: { home: HomeState }) {
   const [error, setError] = useState<string>()
   const [roomError, setRoomError] = useState<string>()
   const [adding, setAdding] = useState(false)
-  useEffect(() => setSettings(home.config.settings), [home.config.settings])
+  // Typed text for number fields, so "3,5" (decimal comma) or "3.5" both work while typing.
+  const [tariffText, setTariffText] = useState(formatDecimal(home.config.settings.tariffPerKwh, 4, 2))
+  const [latText, setLatText] = useState(coord(home.config.settings.latitude))
+  const [lonText, setLonText] = useState(coord(home.config.settings.longitude))
+  useEffect(() => {
+    setSettings(home.config.settings)
+    setTariffText(formatDecimal(home.config.settings.tariffPerKwh, 4, 2))
+    setLatText(coord(home.config.settings.latitude))
+    setLonText(coord(home.config.settings.longitude))
+  }, [home.config.settings])
 
   const saveSettings = async (e: React.FormEvent) => {
     e.preventDefault()
+    const tariff = parseDecimal(tariffText)
+    if (!Number.isFinite(tariff) || tariff < 0) return setError('Enter the electricity price as a number, for example 3,50.')
+    if (!isValidTimeZone(settings.timeZone.trim())) return setError(`“${settings.timeZone}” isn’t a time zone this browser knows. Try Africa/Johannesburg.`)
+    const lat = latText.trim() ? parseDecimal(latText) : null
+    const lon = lonText.trim() ? parseDecimal(lonText) : null
+    if (lat !== null && !(Math.abs(lat) <= 90)) return setError('Latitude must be between -90 and 90.')
+    if (lon !== null && !(Math.abs(lon) <= 180)) return setError('Longitude must be between -180 and 180.')
+    if ((lat === null) !== (lon === null)) return setError('Enter both latitude and longitude, or neither.')
     try {
-      await api.saveSettings(settings)
+      // Both fields emptied: ask the hub to forget the location (null alone means "leave unchanged").
+      const hadLocation = home.config.settings.latitude != null || home.config.settings.longitude != null
+      const clearLocation = lat === null && lon === null && hadLocation
+      await api.saveSettings({
+        ...settings,
+        timeZone: settings.timeZone.trim(),
+        tariffPerKwh: tariff,
+        latitude: lat,
+        longitude: lon,
+        ...(clearLocation ? { clearLocation: true } : {}),
+      })
+      setError(undefined)
       setSaved(true)
       setTimeout(() => setSaved(false), 2000)
     } catch (err) {
@@ -32,6 +60,8 @@ export function SettingsPage({ home }: { home: HomeState }) {
     e.preventDefault()
     const name = newRoom.trim()
     if (!name) return
+    const problem = roomNameProblem(home.config.rooms, name)
+    if (problem) return setRoomError(problem)
     const { id, order } = newRoomPlacement(home.config.rooms, name)
     setAdding(true)
     try {
@@ -57,25 +87,30 @@ export function SettingsPage({ home }: { home: HomeState }) {
       <div className="grid-2">
         <form className="panel glass" onSubmit={saveSettings} aria-label="Home settings">
           <h2>Home</h2>
-          <label className="field">
-            <span>Home name</span>
-            <input value={settings.homeName} onChange={(e) => setSettings({ ...settings, homeName: e.target.value })} />
-          </label>
-          <label className="field">
-            <span>Electricity price per kWh ({settings.currency})</span>
-            <input
-              type="number"
-              step="0.01"
-              min={0}
-              value={settings.tariffPerKwh}
-              onChange={(e) => setSettings({ ...settings, tariffPerKwh: Number(e.target.value) })}
-            />
-          </label>
-          <label className="field">
-            <span>Time zone</span>
-            <input value={settings.timeZone} onChange={(e) => setSettings({ ...settings, timeZone: e.target.value })} />
-          </label>
-          {error && <p className="banner warn">{error}</p>}
+          <div className="field">
+            <label htmlFor="settings-home-name">Home name</label>
+            <input id="settings-home-name" value={settings.homeName} maxLength={60} onChange={(e) => setSettings({ ...settings, homeName: e.target.value })} />
+          </div>
+          <div className="field">
+            <label htmlFor="settings-tariff">Electricity price per kWh ({settings.currency})</label>
+            <input id="settings-tariff" inputMode="decimal" placeholder="3,50" value={tariffText} onChange={(e) => setTariffText(e.target.value)} />
+          </div>
+          <div className="field">
+            <label htmlFor="settings-tz">Time zone</label>
+            <input id="settings-tz" placeholder="Africa/Johannesburg" value={settings.timeZone} onChange={(e) => setSettings({ ...settings, timeZone: e.target.value })} />
+          </div>
+          <fieldset className="field coords">
+            <legend>Location, for sunrise and sunset automations (optional)</legend>
+            <label htmlFor="settings-lat">Latitude</label>
+            <input id="settings-lat" inputMode="decimal" placeholder="-26,2" value={latText} onChange={(e) => setLatText(e.target.value)} />
+            <label htmlFor="settings-lon">Longitude</label>
+            <input id="settings-lon" inputMode="decimal" placeholder="28,0" value={lonText} onChange={(e) => setLonText(e.target.value)} />
+          </fieldset>
+          {error && (
+            <p className="banner warn" role="alert">
+              {error}
+            </p>
+          )}
           <button type="submit" className="btn primary">
             {saved ? 'Saved' : 'Save'}
           </button>
@@ -93,7 +128,8 @@ export function SettingsPage({ home }: { home: HomeState }) {
                       type="button"
                       role="radio"
                       aria-checked={r.icon === i}
-                      aria-label={i}
+                      aria-label={roomIconNames[i]}
+                      title={roomIconNames[i]}
                       className={r.icon === i ? 'on' : ''}
                       onClick={() => roomChange(api.saveRoom({ ...r, icon: i }))}
                     >
@@ -104,7 +140,21 @@ export function SettingsPage({ home }: { home: HomeState }) {
                 <input
                   aria-label={`Name of ${r.name}`}
                   defaultValue={r.name}
-                  onBlur={(e) => e.target.value.trim() && e.target.value !== r.name && roomChange(api.saveRoom({ ...r, name: e.target.value.trim() }))}
+                  maxLength={MAX_ROOM_NAME}
+                  onBlur={(e) => {
+                    const name = e.target.value.trim()
+                    if (!name || name === r.name) {
+                      e.target.value = r.name
+                      return
+                    }
+                    const problem = roomNameProblem(home.config.rooms, name, r.id)
+                    if (problem) {
+                      setRoomError(problem)
+                      e.target.value = r.name
+                      return
+                    }
+                    roomChange(api.saveRoom({ ...r, name }))
+                  }}
                 />
                 <span className="muted">{plural(deviceCount(r.id), 'device')}</span>
                 <ConfirmButton
@@ -125,7 +175,7 @@ export function SettingsPage({ home }: { home: HomeState }) {
             </p>
           )}
           <form className="row-form" onSubmit={addRoom}>
-            <input aria-label="New room name" placeholder="Add a room, e.g. Study" value={newRoom} onChange={(e) => setNewRoom(e.target.value)} />
+            <input aria-label="New room name" maxLength={MAX_ROOM_NAME} placeholder="Add a room, e.g. Study" value={newRoom} onChange={(e) => setNewRoom(e.target.value)} />
             <button type="submit" className="btn" disabled={adding}>
               <Icon name="plus" size={16} /> Add
             </button>
@@ -135,3 +185,5 @@ export function SettingsPage({ home }: { home: HomeState }) {
     </>
   )
 }
+
+const coord = (v: number | null | undefined) => (v === null || v === undefined ? '' : formatDecimal(v, 5))

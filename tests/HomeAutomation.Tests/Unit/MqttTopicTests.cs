@@ -35,9 +35,10 @@ public class MqttTopicTests
     [InlineData("#", false)]
     [InlineData("a/+/c", false)]
     [InlineData("a/b#", false)]
-    [InlineData("a//c", false)]
-    [InlineData("/a", false)]
-    [InlineData("a/", false)]
+    [InlineData("a//c", true)]
+    [InlineData("/a", true)]
+    [InlineData("a/", true)]
+    [InlineData("a/\0", false)]
     [InlineData("", false)]
     public void Concrete_topics_are_validated(string topic, bool valid) => Assert.Equal(valid, MqttTopic.IsValidTopic(topic));
 

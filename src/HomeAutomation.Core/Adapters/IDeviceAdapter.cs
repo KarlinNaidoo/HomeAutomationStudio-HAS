@@ -27,6 +27,12 @@ public interface IDeviceAdapter : IAsyncDisposable
 
     Task<CommandResult> ExecuteAsync(DeviceCommand command, DeviceDescriptor device, CancellationToken cancellationToken);
 
+    /// <summary>
+    /// The user forgot the device. The adapter should drop what it knows about it so that its next message announces
+    /// it again as a new device (without a restart).
+    /// </summary>
+    Task ForgetAsync(string deviceId, CancellationToken cancellationToken) => Task.CompletedTask;
+
     AdapterHealth GetHealth();
 }
 
@@ -37,6 +43,8 @@ public interface IAdapterContext
     ValueTask DeviceRemovedAsync(string deviceId);
     ValueTask StateChangedAsync(string deviceId, IReadOnlyDictionary<string, object?> changes);
     ValueTask AvailabilityChangedAsync(string deviceId, bool online);
+    /// <summary>Advisory: the device has been silent for too long (or spoke again). Does not take it offline.</summary>
+    ValueTask StaleChangedAsync(string deviceId, bool stale) => ValueTask.CompletedTask;
 }
 
 public enum HealthStatus { Healthy, Degraded, Unhealthy }

@@ -67,3 +67,15 @@ export function Icon({ name, size = 20, ...rest }: { name: string; size?: number
 }
 
 export const roomIcons = ['home', 'sofa', 'chef', 'bed', 'bath', 'desk', 'garage', 'tree'] as const
+
+/** Human names for the room icons, for screen readers and tooltips. */
+export const roomIconNames: Record<(typeof roomIcons)[number], string> = {
+  home: 'House',
+  sofa: 'Sofa (living room)',
+  chef: 'Chef’s hat (kitchen)',
+  bed: 'Bed (bedroom)',
+  bath: 'Bath (bathroom)',
+  desk: 'Desk (office)',
+  garage: 'Garage',
+  tree: 'Tree (outside)',
+}

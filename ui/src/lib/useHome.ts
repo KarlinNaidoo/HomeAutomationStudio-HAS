@@ -15,16 +15,24 @@ export function useHome(url = defaultWsUrl()) {
   const refreshConfig = useCallback(() => {
     api.home().then((config) => dispatch({ type: 'config', config })).catch(() => {})
   }, [])
-  // Automation names for the activity feed ("Automation “Hallway light” ran", not its id).
+  // The automation list (also names for the activity feed: "Automation “Hallway light” ran", not its id).
+  // Loaded once per page load, then again only when the hub says automations changed.
   const knownAutomations = useRef<Set<string>>(new Set())
+  const loadedAutomations = useRef(false)
+  // Older hubs don't announce automation changes; until we see the event, config changes refresh them too.
+  const hubAnnouncesAutomations = useRef(false)
+  const lastAnnounced = useRef(0)
   const refreshAutomations = useCallback(() => {
+    loadedAutomations.current = true
     api
       .automations()
       .then((rules) => {
         knownAutomations.current = new Set(rules.map((r) => r.id))
-        dispatch({ type: 'automation_names', names: Object.fromEntries(rules.map((r) => [r.id, r.name || r.id])) })
+        dispatch({ type: 'automations', rules })
       })
-      .catch(() => {})
+      .catch(() => {
+        loadedAutomations.current = false
+      })
   }, [])
 
   useEffect(() => {
@@ -39,15 +47,20 @@ export function useHome(url = defaultWsUrl()) {
         retry = 0
         setStatus('live')
         refreshConfig()
-        refreshAutomations()
+        if (!loadedAutomations.current) refreshAutomations()
       }
       socket.onmessage = (msg) => {
         try {
           const evt = JSON.parse(msg.data) as HomeEvent
           if (evt.type === 'home_config_changed') {
             refreshConfig()
+            if (!hubAnnouncesAutomations.current) refreshAutomations()
+          } else if (evt.type === 'automations_changed') {
+            hubAnnouncesAutomations.current = true
+            lastAnnounced.current = Date.now()
             refreshAutomations()
           } else {
+            // The reducer records the run time; an unknown id means a rule we haven't loaded yet.
             if (evt.type === 'automation_triggered' && !knownAutomations.current.has(evt.automationId)) refreshAutomations()
             dispatch(evt)
           }
@@ -85,7 +98,19 @@ export function useHome(url = defaultWsUrl()) {
     dispatch({ type: 'device_removed', deviceId, timestamp: new Date().toISOString() })
   }, [])
 
-  return { home, status, command, refreshConfig, refreshAutomations, removeDevice }
+  /**
+   * After the app saved or deleted an automation: the hub announces the change over the socket, so only
+   * fetch ourselves if that announcement doesn't arrive shortly (older hubs, a dropped frame).
+   */
+  const automationsChanged = useCallback(() => {
+    if (!hubAnnouncesAutomations.current) return refreshAutomations()
+    const since = Date.now()
+    setTimeout(() => {
+      if (lastAnnounced.current < since) refreshAutomations()
+    }, 1500)
+  }, [refreshAutomations])
+
+  return { home, status, command, refreshConfig, refreshAutomations, automationsChanged, removeDevice }
 }
 
 function defaultWsUrl() {

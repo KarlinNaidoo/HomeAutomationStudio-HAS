@@ -26,7 +26,11 @@ public sealed record HomeSettings
     /// <summary>Electricity price per kWh, used for cost estimates.</summary>
     public double TariffPerKwh { get; init; } = 3.50;
     public string Currency { get; init; } = "ZAR";
+    /// <summary>IANA time zone id (e.g. "Africa/Johannesburg"), also used by the analytics service.</summary>
     public string TimeZone { get; init; } = "Africa/Johannesburg";
+    /// <summary>Where the home is, for sunrise/sunset triggers. Null until set.</summary>
+    public double? Latitude { get; init; }
+    public double? Longitude { get; init; }
 }
 
 public sealed record HomeConfig

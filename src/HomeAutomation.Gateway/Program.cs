@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using HomeAutomation.Adapters.Mqtt;
 using HomeAutomation.Core.Automation;
 using HomeAutomation.Core.Engine;
@@ -19,6 +20,8 @@ if (args is ["--healthcheck"])
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.Configure<GatewayOptions>(builder.Configuration.GetSection("Gateway"));
 builder.Services.ConfigureHttpJsonOptions(o => Json.Configure(o.SerializerOptions));
+// Malformed JSON / missing body throws instead of a silent empty 400, so the handler below can say what was wrong.
+builder.Services.Configure<RouteHandlerOptions>(o => o.ThrowOnBadRequest = true);
 
 builder.Services.AddSingleton<InMemoryEventBus>();
 builder.Services.AddSingleton<IEventBus>(sp => sp.GetRequiredService<InMemoryEventBus>());
@@ -53,6 +56,7 @@ builder.Services.AddHttpClient<AnalyticsClient>((sp, http) =>
 });
 builder.Services.AddHostedService<EngineHostedService>();
 builder.Services.AddHostedService<NatsBridge>();
+builder.Services.AddHostedService<AutomationScheduler>();
 // The UI is served by the gateway itself, so browsers only need same-origin access. Cross-origin access (e.g. a UI
 // hosted elsewhere) must be opted into with Gateway:AllowedOrigins; there is no wildcard.
 var allowedOrigins = builder.Configuration.GetSection("Gateway:AllowedOrigins").Get<string[]>() ?? [];
@@ -62,9 +66,22 @@ if (allowedOrigins.Length > 0)
 var app = builder.Build();
 var started = Stopwatch.StartNew();
 
+// Request bodies that can't be read (bad JSON, wrong types, missing required fields) get a readable ProblemDetails.
+app.Use(async (ctx, next) =>
+{
+    try { await next(ctx); }
+    catch (BadHttpRequestException ex) when (!ctx.Response.HasStarted)
+    {
+        var detail = ex.InnerException is JsonException je ? $"{ex.Message} {je.Message}" : ex.Message;
+        ctx.Response.Clear();
+        await Problem(detail, ex.StatusCode).ExecuteAsync(ctx);
+    }
+});
+
 if (allowedOrigins.Length > 0) app.UseCors();
 app.UseWebSockets(new WebSocketOptions { KeepAliveInterval = TimeSpan.FromSeconds(20) });
 app.UseDefaultFiles();
+// Hashed /assets/* are long-cached and immutable; index.html (also served by the SPA fallback below) is no-cache.
 // The page itself must never be cached, or a browser keeps showing the previous UI after an update;
 // the hashed /assets files it points to can be cached forever.
 var staticFiles = new StaticFileOptions
@@ -109,26 +126,56 @@ api.MapGet("/devices/{id}", (string id, DeviceRegistry registry)
 api.MapPost("/devices/{id}/commands", async (string id, CommandRequest req, HomeEngine engine, CancellationToken ct) =>
 {
     if (engine.Registry.Get(id) is null) return Results.NotFound(new { error = $"unknown device '{id}'" });
+    if (req is null || string.IsNullOrWhiteSpace(req.Capability)) return Bad("a command needs a capability");
     var result = await engine.ExecuteAsync(new DeviceCommand(id, req.Capability, req.Value), "api", ct);
     return result.Success ? Results.Ok(result) : Results.BadRequest(result);
 });
 
-api.MapGet("/automations", (AutomationEngine automations) => automations.Rules);
+// Each rule plus what the hub knows about it: lastRunAt (since the hub started) and the referenced devices it can't find.
+api.MapGet("/automations", (AutomationEngine automations, DeviceRegistry registry)
+    => automations.Rules.Select(r => RuleView(r, automations, registry)).ToList());
 
-api.MapPut("/automations/{id}", async (string id, AutomationRule rule, AutomationEngine automations, DeviceRegistry registry, JsonAutomationStore store, CancellationToken ct) =>
+api.MapPut("/automations/{id}", async (string id, AutomationRule rule, AutomationEngine automations, DeviceRegistry registry,
+    JsonAutomationStore store, HomeConfigStore home, IEventBus bus, ILogger<Program> log) =>
 {
-    if (rule.Id != id) return Results.BadRequest(new { error = "id in path and body differ" });
-    if (AutomationValidation.Validate(rule, registry) is { } error) return Results.BadRequest(new { error });
+    if (rule is null) return Bad("the request needs an automation in its body");
+    if (rule.Id != id) return Bad("id in path and body differ");
+    var previous = automations.Get(id);
+    var settings = home.Current.Settings;
+    if (AutomationValidation.Validate(rule, registry, previous, settings.Latitude is not null && settings.Longitude is not null) is { } error)
+        return Bad(error);
     automations.Upsert(rule);
-    // The snapshot is taken inside the store's lock, so concurrent saves always end with the newest rule set on disk.
-    await store.SaveAsync(() => automations.Rules, ct);
-    return Results.Ok(rule);
+    try
+    {
+        // The snapshot is taken inside the store's lock, so concurrent saves always end with the newest rule set on disk.
+        // Not cancellable: the rule is already live, so the save must finish (or fail and be rolled back).
+        await store.SaveAsync(() => automations.Rules, CancellationToken.None);
+    }
+    catch (Exception ex)
+    {
+        log.LogError(ex, "Saving automation {Id} failed; rolled back", id);
+        if (previous is null) automations.Remove(id); else automations.Upsert(previous);
+        return Problem($"the automation could not be saved: {ex.Message}", 500);
+    }
+    bus.Publish(new AutomationsChangedEvent());
+    return Results.Ok(RuleView(rule, automations, registry));
 });
 
-api.MapDelete("/automations/{id}", async (string id, AutomationEngine automations, JsonAutomationStore store, CancellationToken ct) =>
+api.MapDelete("/automations/{id}", async (string id, AutomationEngine automations, JsonAutomationStore store, IEventBus bus, ILogger<Program> log) =>
 {
-    if (!automations.Remove(id)) return Results.NotFound();
-    await store.SaveAsync(() => automations.Rules, ct);
+    var previous = automations.Get(id);
+    if (previous is null || !automations.Remove(id)) return Results.NotFound();
+    try
+    {
+        await store.SaveAsync(() => automations.Rules, CancellationToken.None);
+    }
+    catch (Exception ex)
+    {
+        log.LogError(ex, "Deleting automation {Id} failed; rolled back", id);
+        automations.Upsert(previous);
+        return Problem($"the automation could not be deleted: {ex.Message}", 500);
+    }
+    bus.Publish(new AutomationsChangedEvent());
     return Results.NoContent();
 });
 
@@ -139,11 +186,16 @@ api.MapGet("/home", (HomeConfigStore home) => home.Current);
 api.MapPut("/home/settings", async (HomeSettingsPatch patch, HomeConfigStore home, CancellationToken ct) =>
 {
     // Missing fields keep their current value.
-    if (patch.TariffPerKwh is < 0 or > 1000 || patch.TariffPerKwh is double.NaN) return Results.BadRequest(new { error = "tariff out of range" });
-    if (patch.HomeName is not null && string.IsNullOrWhiteSpace(patch.HomeName)) return Results.BadRequest(new { error = "the home needs a name" });
-    if (patch.Currency is not null && string.IsNullOrWhiteSpace(patch.Currency)) return Results.BadRequest(new { error = "currency must not be empty" });
-    if (patch.TimeZone is not null && !TimeZoneInfo.TryFindSystemTimeZoneById(patch.TimeZone, out _))
-        return Results.BadRequest(new { error = $"unknown time zone '{patch.TimeZone}'" });
+    if (patch is null) return Bad("the request needs settings in its body");
+    if (patch.TariffPerKwh is < 0 or > 1000 || patch.TariffPerKwh is double.NaN) return Bad("tariff out of range");
+    if (patch.HomeName is not null && string.IsNullOrWhiteSpace(patch.HomeName)) return Bad("the home needs a name");
+    if (patch.HomeName?.Trim().Length > MaxNameLength) return Bad($"the home name can be at most {MaxNameLength} characters");
+    if (patch.Currency is not null && string.IsNullOrWhiteSpace(patch.Currency)) return Bad("currency must not be empty");
+    if (patch.Latitude is < -90 or > 90 || patch.Latitude is double.NaN) return Bad("latitude must be between -90 and 90");
+    if (patch.Longitude is < -180 or > 180 || patch.Longitude is double.NaN) return Bad("longitude must be between -180 and 180");
+    string? timeZone = null;
+    if (patch.TimeZone is not null && (timeZone = ToIanaZone(patch.TimeZone)) is null)
+        return Bad($"unknown time zone '{patch.TimeZone}'");
     var cfg = await home.UpdateAsync(c => c with
     {
         Settings = c.Settings with
@@ -151,7 +203,9 @@ api.MapPut("/home/settings", async (HomeSettingsPatch patch, HomeConfigStore hom
             HomeName = patch.HomeName?.Trim() ?? c.Settings.HomeName,
             TariffPerKwh = patch.TariffPerKwh ?? c.Settings.TariffPerKwh,
             Currency = patch.Currency?.Trim() ?? c.Settings.Currency,
-            TimeZone = patch.TimeZone ?? c.Settings.TimeZone,
+            TimeZone = timeZone ?? c.Settings.TimeZone,
+            Latitude = patch.ClearLocation == true ? null : patch.Latitude ?? c.Settings.Latitude,
+            Longitude = patch.ClearLocation == true ? null : patch.Longitude ?? c.Settings.Longitude,
         },
     }, ct);
     return Results.Ok(cfg.Settings);
@@ -159,14 +213,25 @@ api.MapPut("/home/settings", async (HomeSettingsPatch patch, HomeConfigStore hom
 
 api.MapPut("/rooms/{id}", async (string id, RoomRequest req, HomeConfigStore home, CancellationToken ct) =>
 {
-    if (string.IsNullOrWhiteSpace(req.Name)) return Results.BadRequest(new { error = "a room needs a name" });
+    if (req is null || string.IsNullOrWhiteSpace(req.Name)) return Bad("a room needs a name");
+    var name = req.Name.Trim();
+    if (name.Length > MaxNameLength) return Bad($"a room name can be at most {MaxNameLength} characters");
+    string? duplicate = null;
     var cfg = await home.UpdateAsync(c =>
     {
+        // Checked inside the update so two concurrent requests can't both create "Kitchen".
+        if (c.Rooms.Any(r => r.Id != id && string.Equals(r.Name, name, StringComparison.OrdinalIgnoreCase)))
+        {
+            duplicate = name;
+            return c;
+        }
         var rooms = c.Rooms.Where(r => r.Id != id).ToList();
         var existing = c.Rooms.FirstOrDefault(r => r.Id == id);
-        rooms.Add(new Room(id, req.Name.Trim(), req.Icon ?? existing?.Icon ?? "home", req.Order ?? existing?.Order ?? c.Rooms.Count));
+        var order = req.Order ?? existing?.Order ?? (c.Rooms.Count == 0 ? 0 : c.Rooms.Max(r => r.Order) + 1);
+        rooms.Add(new Room(id, name, req.Icon ?? existing?.Icon ?? "home", order));
         return c with { Rooms = rooms.OrderBy(r => r.Order).ToList() };
     }, ct);
+    if (duplicate is not null) return Bad($"there is already a room called '{duplicate}'");
     return Results.Ok(cfg.Rooms.First(r => r.Id == id));
 });
 
@@ -184,8 +249,12 @@ api.MapDelete("/rooms/{id}", async (string id, HomeConfigStore home, Cancellatio
 api.MapMethods("/devices/{id}", ["PATCH"], async (string id, DeviceMetaPatch patch, DeviceRegistry registry, HomeConfigStore home, CancellationToken ct) =>
 {
     if (registry.Get(id) is null && !home.Current.Devices.ContainsKey(id)) return Results.NotFound();
+    if (patch is null) return Bad("the request needs device settings in its body");
+    if (patch.Name?.Trim().Length > MaxNameLength) return Bad($"a device name can be at most {MaxNameLength} characters");
+    if (patch.ComponentNames?.Values.Any(v => v?.Trim().Length > MaxNameLength) == true)
+        return Bad($"a component name can be at most {MaxNameLength} characters");
     if (patch.RoomId is { Length: > 0 } roomId && home.Current.Rooms.All(r => r.Id != roomId))
-        return Results.BadRequest(new { error = $"unknown room '{roomId}'" });
+        return Bad($"unknown room '{roomId}'");
     var cfg = await home.UpdateDeviceAsync(id, m => m with
     {
         Name = patch.Name is null ? m.Name : (patch.Name.Trim() is { Length: > 0 } n ? n : null),
@@ -198,12 +267,17 @@ api.MapMethods("/devices/{id}", ["PATCH"], async (string id, DeviceMetaPatch pat
     return Results.Ok(cfg.Devices[id]);
 });
 
-// Forget a device: drop it from the registry and from the home config (name, room). Clients get device_removed.
-// If the device is still online and announces itself again it comes back as a new, unadopted device.
-api.MapDelete("/devices/{id}", async (string id, DeviceRegistry registry, HomeConfigStore home, CancellationToken ct) =>
+// Automations that refer to a device (trigger, condition or action), so the UI can warn before forgetting it.
+api.MapGet("/devices/{id}/usages", (string id, AutomationEngine automations)
+    => automations.Rules.Where(r => r.ReferencedDevices().Contains(id)).Select(r => new AutomationUsage(r.Id, r.Name)).ToList());
+
+// Forget a device: drop it from its adapter, the registry and the home config (name, room). Clients get device_removed.
+// If the device is still online, its next message announces it again as a new, unadopted device (no restart needed).
+// Automations that refer to it are kept; GET /api/automations lists the device under their missingDevices.
+api.MapDelete("/devices/{id}", async (string id, HomeEngine engine, HomeConfigStore home, CancellationToken ct) =>
 {
     var inConfig = home.Current.Devices.ContainsKey(id);
-    var removed = registry.Remove(id);
+    var removed = await engine.ForgetDeviceAsync(id, ct);
     if (!removed && !inConfig) return Results.NotFound();
     if (inConfig)
         await home.UpdateAsync(c => c with { Devices = c.Devices.Where(kv => kv.Key != id).ToDictionary() }, ct);
@@ -263,6 +337,35 @@ static List<EnergyDay> ParseDays(JsonElement? body)
     return result;
 }
 
+// A 400 with a ProblemDetails body; "error" repeats the message for clients that read that field.
+static IResult Bad(string message) => Problem(message, StatusCodes.Status400BadRequest);
+
+static IResult Problem(string message, int status)
+    => Results.Problem(detail: message, statusCode: status, title: status == 400 ? "Bad request" : null,
+        extensions: (IDictionary<string, object?>)new Dictionary<string, object?> { ["error"] = message });
+
+static JsonObject RuleView(AutomationRule rule, AutomationEngine automations, DeviceRegistry registry)
+{
+    var node = JsonSerializer.SerializeToNode(rule, Json.Options)!.AsObject();
+    if (automations.LastRunAt(rule.Id) is { } last) node["lastRunAt"] = last;
+    node["missingDevices"] = new JsonArray(rule.ReferencedDevices().Where(d => registry.Get(d) is null).Select(d => (JsonNode?)d).ToArray());
+    return node;
+}
+
+// Stores IANA ids ("Africa/Johannesburg"), which the analytics service (Python zoneinfo) understands; a Windows id
+// ("South Africa Standard Time") is converted.
+static string? ToIanaZone(string id)
+{
+    if (string.IsNullOrWhiteSpace(id)) return null;
+    id = id.Trim();
+    // The hub runs with invariant globalization (no ICU), where .NET can't convert Windows ids itself: common ones here.
+    if (WindowsZones.TryGetValue(id, out var known)) return known;
+    if (TimeZoneInfo.TryConvertWindowsIdToIanaId(id, out var iana)) return iana;
+    if (!TimeZoneInfo.TryFindSystemTimeZoneById(id, out var zone)) return null;
+    if (zone.HasIanaId) return zone.Id;
+    return TimeZoneInfo.TryConvertWindowsIdToIanaId(zone.Id, out iana) ? iana : null;
+}
+
 static TimeZoneInfo FindZone(string id)
 {
     try { return TimeZoneInfo.FindSystemTimeZoneById(id); }
@@ -270,6 +373,9 @@ static TimeZoneInfo FindZone(string id)
 }
 
 app.Map("/ws", (HttpContext http, DeviceRegistry registry, IEventBus bus) => WebSocketHandler.HandleAsync(http, registry, bus, allowedOrigins));
+
+// Unknown API routes are a JSON 404, never the UI page.
+app.MapFallback("/api/{**rest}", (HttpContext http) => Results.NotFound(new { error = $"no API route {http.Request.Method} {http.Request.Path}" }));
 
 // Single-page UI fallback when the UI is bundled into wwwroot.
 if (Directory.Exists(Path.Combine(app.Environment.ContentRootPath, "wwwroot")))
@@ -282,10 +388,29 @@ await app.RunAsync();
 return 0;
 
 public sealed record CommandRequest(string Capability, JsonElement Value);
-public sealed record HomeSettingsPatch(string? HomeName, double? TariffPerKwh, string? Currency, string? TimeZone);
+public sealed record HomeSettingsPatch(string? HomeName, double? TariffPerKwh, string? Currency, string? TimeZone,
+    double? Latitude = null, double? Longitude = null, bool? ClearLocation = null);
+public sealed record AutomationUsage(string Id, string Name);
 public sealed record RoomRequest(string Name, string? Icon, int? Order);
 public sealed record DeviceMetaPatch(string? Name, string? RoomId, string? Icon, bool? Adopted, bool? Favourite, Dictionary<string, string>? ComponentNames);
 public sealed record EnergyDay(string Date, double Kwh);
 public sealed record EnergyMeter(string DeviceId, string Name, double? PowerW, IReadOnlyList<EnergyDay> Days);
 
-public partial class Program;
+public partial class Program
+{
+    private static readonly Dictionary<string, string> WindowsZones = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["South Africa Standard Time"] = "Africa/Johannesburg", ["UTC"] = "Etc/UTC", ["Coordinated Universal Time"] = "Etc/UTC",
+        ["GMT Standard Time"] = "Europe/London", ["W. Europe Standard Time"] = "Europe/Berlin", ["Romance Standard Time"] = "Europe/Paris",
+        ["Central Europe Standard Time"] = "Europe/Budapest", ["E. Africa Standard Time"] = "Africa/Nairobi",
+        ["W. Central Africa Standard Time"] = "Africa/Lagos", ["Namibia Standard Time"] = "Africa/Windhoek",
+        ["Mauritius Standard Time"] = "Indian/Mauritius", ["Egypt Standard Time"] = "Africa/Cairo",
+        ["Eastern Standard Time"] = "America/New_York", ["Central Standard Time"] = "America/Chicago",
+        ["Mountain Standard Time"] = "America/Denver", ["Pacific Standard Time"] = "America/Los_Angeles",
+        ["AUS Eastern Standard Time"] = "Australia/Sydney", ["India Standard Time"] = "Asia/Kolkata",
+        ["China Standard Time"] = "Asia/Shanghai", ["Tokyo Standard Time"] = "Asia/Tokyo", ["Arabian Standard Time"] = "Asia/Dubai",
+    };
+
+    /// <summary>Longest room, device or home name.</summary>
+    public const int MaxNameLength = 60;
+}

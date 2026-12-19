@@ -180,9 +180,158 @@ public class AutomationEngineTests
         await Set(fake, "motion:binary_state", false);
         await Set(fake, "motion:binary_state", true);
         await Task.Delay(50);
-        auto.Upsert(delayed with { Name = "edited" });
+        auto.Upsert(delayed with { Actions = [delayed.Actions[0] with { DelayMs = 301 }] });   // a real change
         await Task.Delay(500);
         Assert.Empty(fake.Commands);
+    }
+
+    [Fact]
+    public async Task Renaming_or_pausing_keeps_pending_delayed_actions()
+    {
+        var (_, auto, fake) = await Setup();
+        var delayed = MotionRule() with
+        {
+            Actions = [new AutomationAction { DeviceId = "fake:light", CapabilityId = "light:on_off", Value = J("true"), DelayMs = 200 }],
+        };
+        auto.Upsert(delayed);
+        await Set(fake, "motion:binary_state", true);
+        await Task.Delay(30);
+        auto.Upsert(delayed with { Name = "renamed", Enabled = false });
+        await Wait.UntilAsync(() => fake.Commands.Count == 1, because: "the pending action survived a rename/pause");
+        Assert.NotNull(auto.LastRunAt(delayed.Id));
+    }
+
+    [Fact]
+    public async Task Actions_on_one_device_keep_their_order()
+    {
+        var (engine, auto, fake) = await Setup();
+        auto.Upsert(MotionRule() with { Id = "on" });
+        auto.Upsert(MotionRule() with
+        {
+            Id = "off",
+            Trigger = new StateMatch { DeviceId = "fake:sensor", CapabilityId = "motion:binary_state", EqualTo = J("false") },
+            Actions = [new AutomationAction { DeviceId = "fake:light", CapabilityId = "light:on_off", Value = J("false") }],
+        });
+        for (var i = 0; i < 10; i++)
+        {
+            await Set(fake, "motion:binary_state", true);
+            await Set(fake, "motion:binary_state", false);
+        }
+        await Wait.UntilAsync(() => { lock (fake.Commands) return fake.Commands.Count == 20; });
+        lock (fake.Commands)
+            Assert.Equal(Enumerable.Range(0, 20).Select(i => (object)(i % 2 == 0)), fake.Commands.Select(c => c.Value));
+        Assert.Equal(false, engine.Registry.Get("fake:light")!.State["light:on_off"]);
+    }
+
+    private static readonly TimeZoneInfo Joburg = TimeZoneInfo.FindSystemTimeZoneById("Africa/Johannesburg");
+
+    private static AutomationRule ScheduleRule(StateMatch trigger, IReadOnlyList<StateMatch>? conditions = null) => new()
+    {
+        Id = "sched",
+        Trigger = trigger,
+        Conditions = conditions ?? [],
+        Actions = [new AutomationAction { DeviceId = "fake:light", CapabilityId = "light:on_off", Value = J("true") }],
+    };
+
+    [Fact]
+    public async Task Time_trigger_fires_once_in_its_minute_on_its_days_in_the_home_zone()
+    {
+        var (_, auto, fake) = await Setup();
+        auto.Upsert(ScheduleRule(new StateMatch { Time = "04:00", Days = [1, 2, 3, 4, 5] }));
+        var ctx = new ScheduleContext(Joburg);
+        var monday0400 = DateTimeOffset.Parse("2026-12-21T02:00:00Z");   // 04:00 SAST, a Monday
+        Assert.Equal(0, auto.RunSchedule(monday0400.AddMinutes(-1), ctx));
+        Assert.Equal(1, auto.RunSchedule(monday0400.AddSeconds(5), ctx));
+        Assert.Equal(0, auto.RunSchedule(monday0400.AddSeconds(40), ctx));   // same minute: no double fire
+        Assert.Equal(0, auto.RunSchedule(monday0400.AddMinutes(1), ctx));
+        Assert.Equal(0, auto.RunSchedule(monday0400.AddDays(5), ctx));       // Saturday
+        Assert.Equal(0, auto.RunSchedule(monday0400, ScheduleContext.Utc));  // 02:00 in UTC
+        await Wait.UntilAsync(() => fake.Commands.Count == 1);
+
+        auto.Upsert(ScheduleRule(new StateMatch { Time = "04:00" }) with { Enabled = false });
+        Assert.Equal(0, auto.RunSchedule(monday0400.AddDays(1), ctx));
+    }
+
+    [Fact]
+    public async Task Schedule_respects_conditions()
+    {
+        var (_, auto, fake) = await Setup();
+        auto.Upsert(ScheduleRule(new StateMatch { Time = "18:30" },
+            [new StateMatch { DeviceId = "fake:sensor", CapabilityId = "lux:measurement", Below = 50 }]));
+        await Set(fake, "lux:measurement", 300.0);
+        var t = DateTimeOffset.Parse("2026-12-21T16:30:00Z");
+        Assert.Equal(0, auto.RunSchedule(t, new ScheduleContext(Joburg)));
+        await Set(fake, "lux:measurement", 10.0);
+        Assert.Equal(1, auto.RunSchedule(t.AddDays(1), new ScheduleContext(Joburg)));
+    }
+
+    [Fact]
+    public void Sunrise_and_sunset_are_close_to_almanac_times()
+    {
+        // Johannesburg, 21 Dec 2026: sunrise about 05:13 SAST (03:13 UTC), sunset about 19:01 SAST (17:01 UTC).
+        var rise = SunTimes.Compute(new DateOnly(2026, 12, 21), -26.2, 28.05, sunrise: true)!.Value;
+        var set = SunTimes.Compute(new DateOnly(2026, 12, 21), -26.2, 28.05, sunrise: false)!.Value;
+        Assert.InRange(rise, DateTimeOffset.Parse("2026-12-21T03:08:00Z"), DateTimeOffset.Parse("2026-12-21T03:18:00Z"));
+        Assert.InRange(set, DateTimeOffset.Parse("2026-12-21T16:56:00Z"), DateTimeOffset.Parse("2026-12-21T17:06:00Z"));
+        Assert.Null(SunTimes.Compute(new DateOnly(2026, 12, 21), 80, 0, sunrise: true));   // polar night
+    }
+
+    [Fact]
+    public async Task Sun_trigger_fires_at_offset_from_sunset()
+    {
+        var (_, auto, _) = await Setup();
+        auto.Upsert(ScheduleRule(new StateMatch { Sun = "sunset", OffsetMinutes = -30 }));
+        var ctx = new ScheduleContext(Joburg, -26.2, 28.05);
+        var set = SunTimes.Compute(new DateOnly(2026, 12, 21), -26.2, 28.05, sunrise: false)!.Value.AddMinutes(-30);
+        var fired = Enumerable.Range(-90, 120).Count(m => auto.RunSchedule(set.AddMinutes(m), ctx) == 1);
+        Assert.Equal(1, fired);
+        Assert.Equal(0, auto.RunSchedule(set, ScheduleContext.Utc with { Zone = Joburg }));   // no location: never
+    }
+
+    [Fact]
+    public async Task Schedule_and_value_validation()
+    {
+        var (engine, _, _) = await Setup();
+        string? V(AutomationRule r, bool location = true) => AutomationValidation.Validate(r, engine.Registry, hasLocation: location);
+        Assert.Null(V(ScheduleRule(new StateMatch { Time = "04:00", Days = [1, 5] })));
+        Assert.Null(V(ScheduleRule(new StateMatch { Time = "4:05" })));
+        Assert.Contains("HH:mm", V(ScheduleRule(new StateMatch { Time = "24:00" })));
+        Assert.Contains("HH:mm", V(ScheduleRule(new StateMatch { Time = "noon" })));
+        Assert.Contains("days", V(ScheduleRule(new StateMatch { Time = "04:00", Days = [7] })));
+        Assert.Contains("device", V(ScheduleRule(new StateMatch { Time = "04:00", DeviceId = "fake:sensor" })));
+        Assert.Contains("not both", V(ScheduleRule(new StateMatch { Time = "04:00", Sun = "sunset" })));
+        Assert.Contains("latitude", V(ScheduleRule(new StateMatch { Sun = "sunrise" }), location: false));
+        Assert.Contains("offsetMinutes", V(ScheduleRule(new StateMatch { Sun = "sunrise", OffsetMinutes = 721 })));
+        Assert.Contains("sunrise", V(ScheduleRule(new StateMatch { Sun = "noon" })));
+        Assert.Contains("trigger", V(MotionRule(conditions: [new StateMatch { Time = "04:00" }])));
+        Assert.Contains("true/false", V(MotionRule() with { Actions = [MotionRule().Actions[0] with { Value = J("\"banana\"") }] }));
+        Assert.Null(V(MotionRule() with { Actions = [MotionRule().Actions[0] with { Value = J("\"toggle\"") }] }));
+    }
+
+    [Fact]
+    public async Task Pausing_a_rule_that_refers_to_a_forgotten_device_is_allowed()
+    {
+        var (engine, _, _) = await Setup();
+        var stored = MotionRule() with { Actions = [new AutomationAction { DeviceId = "fake:gone", CapabilityId = "x:on_off", Value = J("true") }] };
+        Assert.Contains("unknown device", AutomationValidation.Validate(stored, engine.Registry));
+        Assert.Null(AutomationValidation.Validate(stored with { Enabled = false, Name = "paused" }, engine.Registry, previous: stored));
+        Assert.Contains("unknown device", AutomationValidation.Validate(stored with { CooldownMs = 5 }, engine.Registry, previous: stored));
+        Assert.Equal(["fake:sensor", "fake:gone"], stored.ReferencedDevices());
+    }
+
+    [Fact]
+    public async Task Dispose_stops_workers_and_pending_actions()
+    {
+        var (_, auto, fake) = await Setup();
+        auto.Upsert(MotionRule() with
+        {
+            Actions = [new AutomationAction { DeviceId = "fake:light", CapabilityId = "light:on_off", Value = J("true"), DelayMs = 150 }],
+        });
+        await Set(fake, "motion:binary_state", true);
+        auto.Dispose();
+        await Task.Delay(300);
+        Assert.Empty(fake.Commands);
+        Assert.Equal(0, auto.RunSchedule(DateTimeOffset.UtcNow, ScheduleContext.Utc));
     }
 
     [Fact]

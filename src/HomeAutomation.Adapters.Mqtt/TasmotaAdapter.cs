@@ -134,7 +134,7 @@ public sealed class TasmotaAdapter(IMqttConnection mqtt) : IDeviceAdapter
             return;
         }
 
-        var entry = _devices.AddOrUpdate(id, _ => new Entry(cfg), (_, e) => { e.Config = cfg; return e; });
+        var entry = _devices.AddOrUpdate(id, _ => new Entry(cfg), (_, e) => { e.Config = cfg; e.Forgotten = false; return e; });
         await _ctx!.DeviceDiscoveredAsync(BuildDescriptor(id, entry)).ConfigureAwait(false);
 
         // Subscribe once per set of topics: a repeated config is a no-op, a changed topic replaces the old handlers.
@@ -147,19 +147,33 @@ public sealed class TasmotaAdapter(IMqttConnection mqtt) : IDeviceAdapter
         entry.Unsubscribe(resetKey: false);
         var subs = new List<IDisposable>
         {
-            await mqtt.SubscribeAsync(cfg.TeleTopic("LWT"), m =>
+            await mqtt.SubscribeAsync(cfg.TeleTopic("LWT"), async m =>
             {
                 var c = entry.Config;
-                if (m.PayloadText == c.Online) return _ctx.AvailabilityChangedAsync(id, true).AsTask();
-                if (m.PayloadText == c.Offline) return _ctx.AvailabilityChangedAsync(id, false).AsTask();
-                return Task.CompletedTask;
+                if (m.PayloadText != c.Online && m.PayloadText != c.Offline) return;
+                await AnnounceIfForgottenAsync(id).ConfigureAwait(false);
+                await _ctx.AvailabilityChangedAsync(id, m.PayloadText == c.Online).ConfigureAwait(false);
             }).ConfigureAwait(false),
-            await mqtt.SubscribeAsync(cfg.StatTopic("RESULT"), m => OnStateJsonAsync(id, m)).ConfigureAwait(false),
-            await mqtt.SubscribeAsync(cfg.TeleTopic("STATE"), m => OnStateJsonAsync(id, m)).ConfigureAwait(false),
-            await mqtt.SubscribeAsync(cfg.TeleTopic("SENSOR"), m => OnSensorJsonAsync(id, m)).ConfigureAwait(false),
-            await mqtt.SubscribeAsync(cfg.StatTopic("+"), m => OnStatPowerAsync(id, m)).ConfigureAwait(false),
+            await mqtt.SubscribeAsync(cfg.StatTopic("RESULT"), async m => { await AnnounceIfForgottenAsync(id).ConfigureAwait(false); await OnStateJsonAsync(id, m).ConfigureAwait(false); }).ConfigureAwait(false),
+            await mqtt.SubscribeAsync(cfg.TeleTopic("STATE"), async m => { await AnnounceIfForgottenAsync(id).ConfigureAwait(false); await OnStateJsonAsync(id, m).ConfigureAwait(false); }).ConfigureAwait(false),
+            await mqtt.SubscribeAsync(cfg.TeleTopic("SENSOR"), async m => { await AnnounceIfForgottenAsync(id).ConfigureAwait(false); await OnSensorJsonAsync(id, m).ConfigureAwait(false); }).ConfigureAwait(false),
+            await mqtt.SubscribeAsync(cfg.StatTopic("+"), async m => { await AnnounceIfForgottenAsync(id).ConfigureAwait(false); await OnStatPowerAsync(id, m).ConfigureAwait(false); }).ConfigureAwait(false),
         };
         entry.SetSubscriptions(subs);
+    }
+
+    /// <summary>The device was forgotten: its next message announces it again (as a new device).</summary>
+    public Task ForgetAsync(string deviceId, CancellationToken cancellationToken)
+    {
+        if (_devices.TryGetValue(deviceId, out var entry)) entry.Forgotten = true;
+        return Task.CompletedTask;
+    }
+
+    private async Task AnnounceIfForgottenAsync(string id)
+    {
+        if (!_devices.TryGetValue(id, out var entry) || !entry.Forgotten) return;
+        entry.Forgotten = false;
+        await _ctx!.DeviceDiscoveredAsync(BuildDescriptor(id, entry)).ConfigureAwait(false);
     }
 
     private async Task OnSensorsConfigAsync(MqttMessage msg)
@@ -417,6 +431,7 @@ public sealed class TasmotaAdapter(IMqttConnection mqtt) : IDeviceAdapter
         public string[] SensorKeys = [];
         public string TempUnit = "C";
         public bool HasDiagnostics;
+        public volatile bool Forgotten;
         public string? SubscribedKey;
         private List<IDisposable> _subs = [];
 

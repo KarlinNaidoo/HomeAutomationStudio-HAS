@@ -12,6 +12,8 @@
   --glass-strong: rgba(22, 26, 38, 0.72);
   /* Overlays (drawers, sheets) need to stay readable over busy content. */
   --overlay-bg: rgba(18, 22, 33, 0.9);
+  /* The bottom nav floats over content: opaque enough that text behind it never reads crisply. */
+  --nav-bg: rgba(18, 22, 33, 0.86);
   --glass-inset: rgba(255, 255, 255, 0.04);
   --glass-border: rgba(255, 255, 255, 0.10);
   --glass-highlight: rgba(255, 255, 255, 0.14);
@@ -52,6 +54,7 @@
   --glass: rgba(255, 255, 255, 0.55);
   --glass-strong: rgba(255, 255, 255, 0.82);
   --overlay-bg: rgba(248, 250, 253, 0.95);
+  --nav-bg: rgba(248, 250, 253, 0.88);
   --glass-inset: rgba(255, 255, 255, 0.5);
   --glass-border: rgba(255, 255, 255, 0.75);
   --glass-highlight: rgba(255, 255, 255, 0.9);
@@ -87,8 +90,8 @@ h3 { font-size: 0.98rem; font-weight: 600; }
   background: var(--glass);
   border: 1px solid var(--glass-border);
   box-shadow: var(--shadow), inset 0 1px 0 var(--glass-highlight);
-  backdrop-filter: var(--blur);
   -webkit-backdrop-filter: var(--blur);
+  backdrop-filter: var(--blur);
   border-radius: var(--radius-lg);
 }
 .glass-inset { background: var(--glass-inset); border: 1px solid var(--glass-border); border-radius: var(--radius); }
@@ -179,7 +182,7 @@ select, input:not([type='range']):not([type='color']) {
 select:focus, input:focus { border-color: var(--accent); }
 select option { background: var(--bg); color: var(--text); }
 .field { display: grid; gap: 6px; }
-.field > span { font-size: 0.82rem; color: var(--text-2); }
+.field > span, .field > label, .field > legend { font-size: 0.82rem; color: var(--text-2); }
 .field.inline { grid-template-columns: auto 1fr auto; align-items: center; gap: 10px; }
 .num { width: 90px; }
 
@@ -275,7 +278,7 @@ select option { background: var(--bg); color: var(--text); }
 
 /* ---------- Drawer ---------- */
 /* Layers: sidebar/bottom nav 10, room panel 25-30, drawers 50, "More" sheet 55. Overlays are portalled to <body>. */
-.drawer-backdrop { position: fixed; inset: 0; z-index: 50; background: rgba(4, 6, 12, 0.45); backdrop-filter: blur(4px); animation: fade 0.2s ease; }
+.drawer-backdrop { position: fixed; inset: 0; z-index: 50; background: rgba(4, 6, 12, 0.45); -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px); animation: fade 0.2s ease; }
 .drawer {
   position: absolute; top: 12px; right: 12px; bottom: 12px; width: min(520px, calc(100vw - 24px));
   overflow-y: auto; padding: 22px; display: grid; align-content: start; gap: 18px;
@@ -310,7 +313,7 @@ select option { background: var(--bg); color: var(--text); }
 .chart .bar-label { fill: var(--text); font-size: 11px; font-weight: 600; }
 .chart .crosshair { stroke: var(--text-3); stroke-width: 1; }
 .chart-empty { display: grid; place-items: center; color: var(--text-3); font-size: 0.88rem; min-height: 120px; border: 1px dashed var(--glass-border); border-radius: var(--radius); text-align: center; padding: 16px; }
-.tooltip { position: absolute; transform: translate(-50%, -100%); pointer-events: none; display: grid; gap: 2px; padding: 8px 10px; border-radius: 10px; background: var(--glass-strong); border: 1px solid var(--glass-border); backdrop-filter: var(--blur); box-shadow: var(--shadow); white-space: nowrap; font-size: 0.8rem; z-index: 3; }
+.tooltip { position: absolute; transform: translate(-50%, -100%); pointer-events: none; display: grid; gap: 2px; padding: 8px 10px; border-radius: 10px; background: var(--glass-strong); border: 1px solid var(--glass-border); -webkit-backdrop-filter: var(--blur); backdrop-filter: var(--blur); box-shadow: var(--shadow); white-space: nowrap; font-size: 0.8rem; z-index: 3; }
 .tooltip strong { font-size: 0.95rem; }
 .tooltip span { color: var(--text-2); display: flex; align-items: center; gap: 6px; }
 .tooltip .key { display: inline-block; width: 12px; height: 2px; border-radius: 1px; }
@@ -327,7 +330,7 @@ select option { background: var(--bg); color: var(--text); }
 .hero > div:first-child { display: grid; gap: 6px; }
 .hero-value { font-size: 3.4rem; font-weight: 700; letter-spacing: -0.03em; background: linear-gradient(135deg, var(--text), var(--accent)); -webkit-background-clip: text; background-clip: text; color: transparent; }
 .hero-side { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; }
-.hero-side .stat { background: var(--glass-inset); box-shadow: none; backdrop-filter: none; }
+.hero-side .stat { background: var(--glass-inset); box-shadow: none; -webkit-backdrop-filter: none; backdrop-filter: none; }
 .meter-title { display: flex; align-items: center; gap: 8px; border: 0; background: none; padding: 0; cursor: pointer; }
 
 /* ---------- Devices table ---------- */
@@ -382,7 +385,7 @@ select option { background: var(--bg); color: var(--text); }
 /* ---------- Responsive ---------- */
 @media (max-width: 900px) {
   .shell { grid-template-columns: 1fr; }
-  .sidebar { position: fixed; z-index: 10; top: auto; bottom: 10px; left: 10px; right: 10px; margin: 0; height: auto; flex-direction: row; padding: 8px; }
+  .sidebar { position: fixed; z-index: 10; top: auto; bottom: 10px; left: 10px; right: 10px; margin: 0; height: auto; flex-direction: row; padding: 8px; background: var(--nav-bg); }
   .brand, .sidebar-foot .nav-label { display: none; }
   .sidebar ul { display: flex; flex: 1; justify-content: space-around; }
   .nav-item { flex-direction: column; gap: 2px; padding: 6px 8px; font-size: 0.68rem; }
@@ -520,7 +523,7 @@ select option { background: var(--bg); color: var(--text); }
     position: fixed; z-index: 30; top: 12px; right: 12px; bottom: 12px; width: min(420px, calc(100vw - 24px));
     max-height: none; background: var(--overlay-bg); animation: slide 0.28s cubic-bezier(0.2, 0.9, 0.3, 1);
   }
-  .home-layout.room-open .side-backdrop { display: block; position: fixed; inset: 0; z-index: 25; background: rgba(4, 6, 12, 0.45); backdrop-filter: blur(4px); }
+  .home-layout.room-open .side-backdrop { display: block; position: fixed; inset: 0; z-index: 25; background: rgba(4, 6, 12, 0.45); -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px); }
 }
 @media (max-width: 900px) {
   .content:has(.home-layout) { padding: 14px 12px 110px; }
@@ -579,7 +582,7 @@ select option { background: var(--bg); color: var(--text); }
   .sidebar .nav-more { display: block; }
   .nav-item { overflow: visible; }
 }
-.sheet-backdrop { position: fixed; inset: 0; z-index: 55; background: rgba(4, 6, 12, 0.45); backdrop-filter: blur(4px); animation: fade 0.2s ease; }
+.sheet-backdrop { position: fixed; inset: 0; z-index: 55; background: rgba(4, 6, 12, 0.45); -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px); animation: fade 0.2s ease; }
 .sheet {
   position: absolute; left: 10px; right: 10px; bottom: 10px; padding: 10px; display: grid; gap: 6px;
   background: var(--overlay-bg); animation: rise 0.24s cubic-bezier(0.2, 0.9, 0.3, 1);
@@ -594,9 +597,9 @@ select option { background: var(--bg); color: var(--text); }
 .sheet-status { display: flex; align-items: center; gap: 6px; margin: 4px 14px 6px; }
 
 /* Overlays must stay readable where the browser cannot blur behind them. */
-@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-  :root { --overlay-bg: rgb(18, 22, 33); }
-  :root[data-theme='light'] { --overlay-bg: rgb(248, 250, 253); }
+@supports not ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
+  :root { --overlay-bg: rgb(18, 22, 33); --nav-bg: rgb(18, 22, 33); }
+  :root[data-theme='light'] { --overlay-bg: rgb(248, 250, 253); --nav-bg: rgb(248, 250, 253); }
   .drawer-backdrop, .sheet-backdrop, .home-layout.room-open .side-backdrop { background: rgba(4, 6, 12, 0.6); }
 }
 
@@ -624,3 +627,25 @@ select option { background: var(--bg); color: var(--text); }
 .name-tag { display: inline-block; margin-left: 6px; font-size: 0.72rem; font-weight: 500; padding: 1px 7px; border-radius: 999px; background: var(--glass-inset); border: 1px solid var(--glass-border); color: var(--text-2); vertical-align: middle; }
 .name-tag.offline { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 35%, transparent); }
 .room-list li .confirm { grid-column: 1 / -1; justify-content: flex-end; }
+
+/* ---------- Schedules ---------- */
+.templates { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 14px; }
+.rule-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0; font-size: 0.8rem; }
+.rule.broken { border-color: color-mix(in srgb, var(--bad) 35%, var(--glass-border)); }
+.step-fields.schedule { flex-wrap: wrap; }
+.time-input { width: 5.5em; font-variant-numeric: tabular-nums; text-align: center; font-size: 1.05rem; }
+.day-picker { display: grid; gap: 6px; }
+.day-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.chip.day { min-width: 46px; }
+.chip.day.on, .chip[aria-pressed='true'] { background: var(--accent-soft); color: var(--text); border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
+.day-presets { display: flex; gap: 14px; }
+.day-presets .link-btn.current { font-weight: 600; text-decoration: underline; }
+.schedule-note { flex-basis: 100%; margin: 0; }
+.delay.invalid input { border-color: var(--warn); }
+
+/* ---------- Stale devices ---------- */
+.dot.stale { background: var(--warn); }
+.stale-hint { display: block; font-size: 0.75rem; color: var(--warn); }
+.confirm-detail { flex-basis: 100%; font-size: 0.8rem; color: var(--warn); }
+fieldset.field.coords { border: 0; padding: 0; margin: 0; grid-template-columns: auto 1fr; align-items: center; column-gap: 10px; }
+fieldset.field.coords legend { grid-column: 1 / -1; padding: 0; margin-bottom: 6px; }

@@ -8,7 +8,9 @@ Every protocol or ecosystem is supported by an adapter implementing
 | Discover devices | call `context.DeviceDiscoveredAsync(descriptor)`; call again when the device changes, `DeviceRemovedAsync` when it goes away |
 | Describe capabilities | `DeviceDescriptor.Capabilities`, using the kinds in `CapabilityKinds` |
 | Publish state | `context.StateChangedAsync(deviceId, changes)`; send only what you know, the engine drops duplicates |
-| Report availability | `context.AvailabilityChangedAsync(deviceId, online)` |
+| Report availability | `context.AvailabilityChangedAsync(deviceId, online)`, only from a real availability signal (LWT) |
+| Flag silence (optional) | `context.StaleChangedAsync(deviceId, stale)`: advisory, the device stays online and accepts commands |
+| Forget (optional) | `ForgetAsync(deviceId, ct)`: drop what you know so the device's next message announces it again |
 | Accept commands | `ExecuteAsync(command, descriptor, ct)`: values are already validated and normalised (bool, double 0–100, `RgbColor`, string) |
 | Report health | `GetHealth()` |
 
