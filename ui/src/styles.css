@@ -34,6 +34,7 @@
   --blob-2: #5a2aa8;
   --blob-3: #007a70;
   --blob-opacity: 0.22;
+  --grain-opacity: 0.05;
   font-family: var(--font);
   background: var(--bg);
   color: var(--text);
@@ -63,6 +64,7 @@
   --blob-2: #d3b8ff;
   --blob-3: #8fe6d8;
   --blob-opacity: 0.3;
+  --grain-opacity: 0.035;
 }
 
 * { box-sizing: border-box; }
@@ -90,12 +92,43 @@ h3 { font-size: 0.98rem; font-weight: 600; }
 
 /* ---------- Aurora background ---------- */
 .aurora { position: fixed; inset: 0; overflow: hidden; z-index: 0; pointer-events: none; }
-.blob { position: absolute; border-radius: 50%; filter: blur(90px); opacity: var(--blob-opacity); animation: drift 28s ease-in-out infinite alternate; }
-.b1 { width: 46vw; height: 46vw; background: var(--blob-1); top: -14vw; left: -8vw; }
-.b2 { width: 40vw; height: 40vw; background: var(--blob-2); top: 30vh; right: -12vw; animation-delay: -9s; }
-.b3 { width: 34vw; height: 34vw; background: var(--blob-3); bottom: -16vw; left: 30vw; opacity: calc(var(--blob-opacity) * 0.65); animation-delay: -16s; }
-@keyframes drift { to { transform: translate3d(4vw, 3vh, 0) scale(1.08); } }
-@media (prefers-reduced-motion: reduce) { .blob { animation: none; } }
+/* One soft glow layer: three very wide, overlapping washes with long multi-stop falloffs, so the
+   colours melt into each other instead of reading as separate circles. */
+.aurora::before {
+  content: ''; position: absolute; inset: -25%;
+  background:
+    radial-gradient(70% 60% at 18% 12%,
+      color-mix(in srgb, var(--blob-1) 70%, transparent) 0%,
+      color-mix(in srgb, var(--blob-1) 38%, transparent) 28%,
+      color-mix(in srgb, var(--blob-1) 14%, transparent) 52%,
+      color-mix(in srgb, var(--blob-1) 4%, transparent) 72%,
+      transparent 88%),
+    radial-gradient(80% 75% at 88% 62%,
+      color-mix(in srgb, var(--blob-2) 55%, transparent) 0%,
+      color-mix(in srgb, var(--blob-2) 28%, transparent) 30%,
+      color-mix(in srgb, var(--blob-2) 10%, transparent) 55%,
+      color-mix(in srgb, var(--blob-2) 3%, transparent) 75%,
+      transparent 90%),
+    radial-gradient(85% 65% at 40% 100%,
+      color-mix(in srgb, var(--blob-3) 45%, transparent) 0%,
+      color-mix(in srgb, var(--blob-3) 22%, transparent) 30%,
+      color-mix(in srgb, var(--blob-3) 8%, transparent) 55%,
+      color-mix(in srgb, var(--blob-3) 2%, transparent) 75%,
+      transparent 90%);
+  opacity: calc(var(--blob-opacity) * 2.2);
+  animation: aurora-drift 60s ease-in-out infinite alternate;
+  will-change: transform;
+}
+/* Fine grain dithers the dark gradient so it never shows bands. */
+.aurora::after {
+  content: ''; position: absolute; inset: 0; opacity: var(--grain-opacity, 0.04); mix-blend-mode: overlay;
+  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='160' height='160'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/><feColorMatrix values='0 0 0 0 0.5  0 0 0 0 0.5  0 0 0 0 0.5  0 0 0 1 0'/></filter><rect width='100%' height='100%' filter='url(%23n)'/></svg>");
+}
+@keyframes aurora-drift {
+  50% { transform: translate3d(2vw, -1.5vh, 0) rotate(2deg) scale(1.03); }
+  100% { transform: translate3d(-2vw, 1.5vh, 0) rotate(-1.5deg) scale(1.05); }
+}
+@media (prefers-reduced-motion: reduce) { .aurora::before { animation: none; } }
 
 /* ---------- Shell ---------- */
 .shell { position: relative; display: grid; grid-template-columns: 232px 1fr; min-height: 100vh; }
